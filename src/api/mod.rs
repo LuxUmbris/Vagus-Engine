@@ -11,12 +11,15 @@
 //!
 //! Authors: Vincent Noll
 
+pub mod assets;
 pub mod audio;
 pub mod ecs;
 pub mod event;
 pub mod heightmap;
+pub mod input;
 pub mod material;
 pub mod math;
+pub mod particle;
 pub mod physics;
 pub mod proc_gen;
 pub mod render;
@@ -24,4 +27,5 @@ pub mod rtx;
 pub mod scene;
 pub mod shader;
 pub mod texture;
+pub mod ui;
 pub mod window;

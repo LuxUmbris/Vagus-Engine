@@ -25,6 +25,12 @@ struct Display {
 }
 
 #[repr(C)]
+struct XClassHint {
+    res_name: *mut c_char,
+    res_class: *mut c_char,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct XAnyEvent {
     type_: c_int,
@@ -378,7 +384,7 @@ impl XInput2State {
         }
 
         let mut pointer_mask = [0u8; 1];
-        for event in [XI_BUTTON_PRESS, XI_MOTION, 7] {
+        for event in [XI_BUTTON_PRESS, XI_BUTTON_RELEASE, XI_MOTION, 7] {
             pointer_mask[event as usize / 8] |= 1 << (event as usize % 8);
         }
         let mut device_mask = [0u8; 2];
@@ -569,6 +575,11 @@ unsafe extern "C" {
         background: c_ulong,
     ) -> XWindow;
     fn XStoreName(display: *mut Display, window: XWindow, name: *const c_char) -> c_int;
+    fn XSetClassHint(
+        display: *mut Display,
+        window: XWindow,
+        class_hint: *mut XClassHint,
+    ) -> c_int;
     fn XResizeWindow(
         display: *mut Display,
         window: XWindow,
@@ -693,6 +704,7 @@ const CLIENT_MESSAGE: c_int = 33;
 const GENERIC_EVENT: c_int = 35;
 const XI_DEVICE_CHANGED: c_int = 1;
 const XI_BUTTON_PRESS: c_int = 4;
+const XI_BUTTON_RELEASE: c_int = 5;
 const XI_MOTION: c_int = 6;
 const XI_HIERARCHY_CHANGED: c_int = 11;
 const XI_SCROLL_CLASS: c_int = 3;
@@ -949,11 +961,18 @@ impl Window {
         (self.display.cast(), self.id as u64)
     }
 
-    pub fn create_window(title: &str, width: u32, height: u32) -> Result<Self, String> {
+    pub fn create_window(
+        title: &str,
+        width: u32,
+        height: u32,
+        application_id: &str,
+    ) -> Result<Self, String> {
         if width == 0 || height == 0 {
             return Err("window dimensions must be non-zero".into());
         }
         let title = CString::new(title).map_err(|_| "window title contains NUL")?;
+        let application_id =
+            CString::new(application_id).map_err(|_| "application ID contains NUL")?;
         let display = unsafe { XOpenDisplay(ptr::null()) };
         if display.is_null() {
             return Err("XOpenDisplay failed (check DISPLAY and X server)".into());
@@ -1059,6 +1078,11 @@ impl Window {
         };
         unsafe {
             XStoreName(display, id, title.as_ptr());
+            let mut class_hint = XClassHint {
+                res_name: application_id.as_ptr().cast_mut(),
+                res_class: application_id.as_ptr().cast_mut(),
+            };
+            XSetClassHint(display, id, &mut class_hint);
             XSelectInput(display, id, EVENT_MASK);
         }
         let xinput2 = XInput2State::new(display, id);
@@ -1308,12 +1332,19 @@ impl Window {
         }
 
         match cookie.evtype {
-            XI_BUTTON_PRESS if !cookie.data.is_null() => {
+            XI_BUTTON_PRESS | XI_BUTTON_RELEASE if !cookie.data.is_null() => {
                 let event = unsafe { &*cookie.data.cast::<XIDeviceEvent>() };
                 if event.event == window {
-                    if let Some(translated) =
-                        input.process_wheel_button(event.sourceid, event.detail)
-                    {
+                    let pressed = cookie.evtype == XI_BUTTON_PRESS;
+                    let translated = match u32::try_from(event.detail) {
+                        Ok(4..=7) if pressed => {
+                            input.process_wheel_button(event.sourceid, event.detail)
+                        }
+                        Ok(4..=7) => None,
+                        Ok(button) => x11_button_event(button, pressed),
+                        Err(_) => None,
+                    };
+                    if let Some(translated) = translated {
                         events.push(translated);
                     }
                 }
@@ -1321,6 +1352,11 @@ impl Window {
             XI_MOTION if !cookie.data.is_null() => {
                 let event = unsafe { &*cookie.data.cast::<XIDeviceEvent>() };
                 if event.event == window {
+                    // Selecting XI_Motion can replace the core MotionNotify for this client.
+                    events.push(Event::PointerMoved {
+                        x: event.event_x as i32,
+                        y: event.event_y as i32,
+                    });
                     events.extend(input.process_motion(event));
                 }
             }
@@ -2045,7 +2081,7 @@ mod tests {
     #[ignore = "requires a live X server and VAGUS_TEST_X11_INPUT=1"]
     fn x11_window_enables_detectable_keyboard_repeat() {
         assert_eq!(std::env::var("VAGUS_TEST_X11_INPUT").as_deref(), Ok("1"));
-        let window = super::Window::create_window("Vagus repeat test", 1, 1).unwrap();
+        let window = super::Window::create_window("Vagus repeat test", 1, 1, "vagus").unwrap();
         let mut supported = 0;
         let enabled = unsafe { super::XkbGetDetectableAutoRepeat(window.display, &mut supported) };
         assert_ne!(
@@ -2062,7 +2098,8 @@ mod tests {
     #[ignore = "requires a live X server and VAGUS_TEST_X11_INPUT=1"]
     fn x11_fallback_suppresses_legacy_repeat_release_pairs() {
         assert_eq!(std::env::var("VAGUS_TEST_X11_INPUT").as_deref(), Ok("1"));
-        let mut window = super::Window::create_window("Vagus repeat fallback test", 1, 1).unwrap();
+        let mut window =
+            super::Window::create_window("Vagus repeat fallback test", 1, 1, "vagus").unwrap();
         window.detectable_keyboard_repeat = false;
 
         let mut release = key_event(super::KEY_RELEASE, window.id, 100, 38);
@@ -2132,7 +2169,7 @@ mod tests {
 
     #[test]
     fn x11_input_context_lifecycle_is_safe_when_display_is_available() {
-        let mut window = match super::Window::create_window("Vagus input test", 1, 1) {
+        let mut window = match super::Window::create_window("Vagus input test", 1, 1, "vagus") {
             Ok(window) => window,
             Err(error) if error.starts_with("XOpenDisplay failed") => return,
             Err(error) => panic!("failed to create X11 input-test window: {error}"),

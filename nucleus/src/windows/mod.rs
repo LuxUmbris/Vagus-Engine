@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
+use std::sync::Mutex;
 
 use crate::input_text::{
     decode_utf16_preedit, decode_utf16_text, emit_ime_composition_events, Utf16InputState,
@@ -32,6 +33,8 @@ type HBrush = Handle;
 type WParam = usize;
 type LParam = isize;
 type LResult = isize;
+
+static PROCESS_APPLICATION_ID: Mutex<Option<String>> = Mutex::new(None);
 
 type WindowProc = Option<unsafe extern "system" fn(Handle, u32, WParam, LParam) -> LResult>;
 
@@ -97,6 +100,38 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HInstance;
     fn GetLastError() -> u32;
     fn SetLastError(error: u32);
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SetCurrentProcessExplicitAppUserModelID(application_id: *const u16) -> i32;
+}
+
+fn register_application_id(application_id: &str) -> Result<(), String> {
+    let mut registered = PROCESS_APPLICATION_ID
+        .lock()
+        .map_err(|_| "Windows application identity lock was poisoned")?;
+    if let Some(current) = registered.as_deref() {
+        return if current == application_id {
+            Ok(())
+        } else {
+            Err("Windows allows only one application identity per process".into())
+        };
+    }
+
+    let wide_id: Vec<u16> = OsStr::new(application_id)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe { SetCurrentProcessExplicitAppUserModelID(wide_id.as_ptr()) };
+    if result < 0 {
+        return Err(format!(
+            "SetCurrentProcessExplicitAppUserModelID failed: 0x{:08X}",
+            result as u32
+        ));
+    }
+    *registered = Some(application_id.to_owned());
+    Ok(())
 }
 
 #[link(name = "user32")]
@@ -222,10 +257,16 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn create_window(title: &str, width: i32, height: i32) -> Result<Self, String> {
+    pub fn create_window(
+        title: &str,
+        width: i32,
+        height: i32,
+        application_id: &str,
+    ) -> Result<Self, String> {
         if width <= 0 || height <= 0 {
             return Err("window dimensions must be positive".into());
         }
+        register_application_id(application_id)?;
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
         if instance.is_null() {
             return Err(format!("GetModuleHandleW failed: {}", unsafe {

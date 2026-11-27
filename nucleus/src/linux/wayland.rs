@@ -82,7 +82,12 @@ impl Default for NativeEvent {
 }
 
 unsafe extern "C" {
-    fn vagus_wayland_create(title: *const c_char, width: i32, height: i32) -> *mut c_void;
+    fn vagus_wayland_create(
+        title: *const c_char,
+        application_id: *const c_char,
+        width: i32,
+        height: i32,
+    ) -> *mut c_void;
     fn vagus_wayland_poll(window: *mut c_void, events: *mut NativeEvent, capacity: i32) -> i32;
     fn vagus_wayland_display(window: *mut c_void) -> *mut c_void;
     fn vagus_wayland_surface(window: *mut c_void) -> *mut c_void;
@@ -242,12 +247,26 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn create_window(title: &str, width: u32, height: u32) -> Result<Self, String> {
+    pub fn create_window(
+        title: &str,
+        width: u32,
+        height: u32,
+        application_id: &str,
+    ) -> Result<Self, String> {
         if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
             return Err("window dimensions must be positive and fit in i32".into());
         }
         let title = CString::new(title).map_err(|_| "window title contains NUL")?;
-        let native = unsafe { vagus_wayland_create(title.as_ptr(), width as i32, height as i32) };
+        let application_id =
+            CString::new(application_id).map_err(|_| "application ID contains NUL")?;
+        let native = unsafe {
+            vagus_wayland_create(
+                title.as_ptr(),
+                application_id.as_ptr(),
+                width as i32,
+                height as i32,
+            )
+        };
         if native.is_null() {
             return Err(
                 "Wayland window creation failed (check compositor and xdg-shell support)".into(),
@@ -739,6 +758,18 @@ mod tests {
 
         assert_eq!(
             unsafe { vagus_wayland_test_preedit_truncates_on_utf8_boundary() },
+            1
+        );
+    }
+
+    #[test]
+    fn native_key_fallback_is_preserved_when_text_input_is_active() {
+        unsafe extern "C" {
+            fn vagus_wayland_test_keyboard_fallback_when_text_input_active() -> i32;
+        }
+
+        assert_eq!(
+            unsafe { vagus_wayland_test_keyboard_fallback_when_text_input_active() },
             1
         );
     }

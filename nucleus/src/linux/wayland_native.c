@@ -479,17 +479,30 @@ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard, uint32_t f
 static void text_input_enter(void *data, struct zwp_text_input_v3 *text_input,
                              struct wl_surface *surface)
 {
-    (void)data;
-    (void)text_input;
-    (void)surface;
+    VagusWaylandWindow *window = data;
+    if (!window || text_input != window->text_input || surface != window->surface)
+        return;
+    if (!window->text_input_active)
+    {
+        zwp_text_input_v3_set_content_type(
+            text_input, 0, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+        zwp_text_input_v3_enable(text_input);
+        zwp_text_input_v3_commit(text_input);
+        window->text_input_active = 1;
+    }
 }
 
 static void text_input_leave(void *data, struct zwp_text_input_v3 *text_input,
                              struct wl_surface *surface)
 {
-    (void)text_input;
     (void)surface;
-    ((VagusWaylandWindow *)data)->text_input_active = 0;
+    VagusWaylandWindow *window = data;
+    if (window && window->text_input_active && text_input == window->text_input)
+    {
+        window->text_input_active = 0;
+        zwp_text_input_v3_disable(text_input);
+        zwp_text_input_v3_commit(text_input);
+    }
 }
 
 static void text_input_preedit(void *data, struct zwp_text_input_v3 *text_input,
@@ -817,12 +830,6 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t se
     (void)keys;
     VagusWaylandWindow *window = data;
     push_event(window, (VagusEvent){.kind = 8, .pressed = 1});
-    if (window->text_input)
-    {
-        zwp_text_input_v3_enable(window->text_input);
-        zwp_text_input_v3_commit(window->text_input);
-        window->text_input_active = 1;
-    }
 }
 
 static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial,
@@ -833,9 +840,9 @@ static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t se
     (void)surface;
     VagusWaylandWindow *window = data;
     push_event(window, (VagusEvent){.kind = 8, .pressed = 0});
-    window->text_input_active = 0;
-    if (window->text_input)
+    if (window->text_input_active && window->text_input)
     {
+        window->text_input_active = 0;
         zwp_text_input_v3_disable(window->text_input);
         zwp_text_input_v3_commit(window->text_input);
     }
@@ -854,7 +861,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t seri
         xkb_keycode_t keycode = key + 8;
         xkb_state_update_key(window->xkb_state, keycode,
                              state == WL_KEYBOARD_KEY_STATE_PRESSED ? XKB_KEY_DOWN : XKB_KEY_UP);
-        if (state == WL_KEYBOARD_KEY_STATE_PRESSED && !window->text_input_active)
+        if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
         {
             xkb_keysym_t keysym = xkb_state_key_get_one_sym(window->xkb_state, keycode);
             if (keysym != XKB_KEY_NoSymbol)
@@ -862,6 +869,47 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t seri
         }
     }
 }
+
+int vagus_wayland_test_keyboard_fallback_when_text_input_active(void)
+{
+    struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!context)
+        return 0;
+    struct xkb_rule_names rules = {.layout = "us"};
+    struct xkb_keymap *keymap =
+        xkb_keymap_new_from_names(context, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!keymap)
+    {
+        xkb_context_unref(context);
+        return 0;
+    }
+    struct xkb_state *state = xkb_state_new(keymap);
+    if (!state)
+    {
+        xkb_keymap_unref(keymap);
+        xkb_context_unref(context);
+        return 0;
+    }
+
+    VagusWaylandWindow window = {0};
+    window.xkb_state = state;
+    window.text_input_active = 1;
+    keyboard_key(&window, NULL, 0, 0, 30, WL_KEYBOARD_KEY_STATE_PRESSED);
+
+    int found = 0;
+    for (size_t index = 0; index < window.events.count; ++index)
+    {
+        VagusEvent *event = &window.events.items[index];
+        if (event->kind == VAGUS_EVENT_KEYSYM && event->code == XKB_KEY_a)
+            found = 1;
+    }
+    free_event_queues(&window);
+    xkb_state_unref(state);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(context);
+    return found;
+}
+
 static void keyboard_modifiers(void *data, struct wl_keyboard *keyboard, uint32_t serial,
                                uint32_t depressed, uint32_t latched, uint32_t locked,
                                uint32_t group)
@@ -905,9 +953,13 @@ static void seat_name(void *data, struct wl_seat *seat, const char *name)
 }
 static const struct wl_seat_listener seat_listener = {seat_capabilities, seat_name};
 
-void *vagus_wayland_create(const char *title, int32_t width, int32_t height)
+void *vagus_wayland_create(
+    const char *title,
+    const char *application_id,
+    int32_t width,
+    int32_t height)
 {
-    if (width <= 0 || height <= 0)
+    if (!title || !application_id || !application_id[0] || width <= 0 || height <= 0)
         return NULL;
     VagusWaylandWindow *window = calloc(1, sizeof(*window));
     if (!window)
@@ -958,7 +1010,7 @@ void *vagus_wayland_create(const char *title, int32_t width, int32_t height)
             window->decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
     }
     xdg_toplevel_set_title(window->toplevel, title);
-    xdg_toplevel_set_app_id(window->toplevel, "vagus");
+    xdg_toplevel_set_app_id(window->toplevel, application_id);
     xdg_toplevel_set_min_size(window->toplevel, 0, 0);
     wl_surface_commit(window->surface);
     if (wl_display_roundtrip(window->display) < 0 || !window->configured)
@@ -989,16 +1041,38 @@ int32_t vagus_wayland_poll(void *opaque, VagusEvent *output, int32_t capacity)
     VagusWaylandWindow *window = opaque;
     if (!window || !output || capacity <= 0)
         return 0;
-    wl_display_dispatch_pending(window->display);
-    wl_display_flush(window->display);
+    while (wl_display_prepare_read(window->display) != 0)
+    {
+        if (wl_display_dispatch_pending(window->display) < 0)
+            return -1;
+    }
+    if (wl_display_flush(window->display) < 0 && errno != EAGAIN)
+    {
+        wl_display_cancel_read(window->display);
+        return -1;
+    }
     struct pollfd descriptor = {.fd = wl_display_get_fd(window->display), .events = POLLIN};
     int ready;
     do
     {
         ready = poll(&descriptor, 1, 0);
     } while (ready < 0 && errno == EINTR);
-    if (ready > 0)
-        wl_display_dispatch(window->display);
+    if (ready < 0)
+    {
+        wl_display_cancel_read(window->display);
+        return -1;
+    }
+    if (ready > 0 && (descriptor.revents & (POLLIN | POLLERR | POLLHUP)) != 0)
+    {
+        if (wl_display_read_events(window->display) < 0)
+            return -1;
+    }
+    else
+    {
+        wl_display_cancel_read(window->display);
+    }
+    if (wl_display_dispatch_pending(window->display) < 0)
+        return -1;
     if (window->event_queue_failed)
     {
         window->event_queue_failed = 0;

@@ -14,8 +14,20 @@
 use crate::essential::window::InputState;
 use nucleus::WindowHandle;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT_WINDOW_ID: AtomicU32 = AtomicU32::new(1);
+
+/// OS application identity used when a window is created without an override.
+pub const DEFAULT_APPLICATION_ID: &str = "vagus";
+
+fn resolve_application_id(application_id: Option<&str>) -> Result<&str, String> {
+    let application_id = application_id.unwrap_or(DEFAULT_APPLICATION_ID);
+    if application_id.is_empty() || application_id.contains('\0') {
+        return Err("application ID must be non-empty and must not contain NUL".into());
+    }
+    Ok(application_id)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Requested native window properties. Window-state flags represent requests, not confirmed state.
@@ -66,14 +78,38 @@ pub struct Window {
     pub cursor_position: (f64, f64),
     pub cursor_inside: bool,
     pub input: InputState,
+    configured: bool,
+    pending_events: Vec<super::event::Event>,
 }
 
 impl Window {
+    /// Creates a window using [`DEFAULT_APPLICATION_ID`].
     pub fn create_window(title: &str, width: u32, height: u32) -> Result<Self, String> {
+        Self::create_window_with_optional_app_id(title, width, height, None)
+    }
+
+    /// Creates a window with a caller-defined OS application identity.
+    /// On Windows, the identity is process-wide and must match for every window.
+    pub fn create_window_with_app_id(
+        title: &str,
+        width: u32,
+        height: u32,
+        application_id: &str,
+    ) -> Result<Self, String> {
+        Self::create_window_with_optional_app_id(title, width, height, Some(application_id))
+    }
+
+    fn create_window_with_optional_app_id(
+        title: &str,
+        width: u32,
+        height: u32,
+        application_id: Option<&str>,
+    ) -> Result<Self, String> {
         if width == 0 || height == 0 {
             return Err("window dimensions must be positive".into());
         }
-        let backend = WindowHandle::create(title, width, height)?;
+        let application_id = resolve_application_id(application_id)?;
+        let backend = WindowHandle::create(title, width, height, application_id)?;
         Ok(Self {
             title: title.to_owned(),
             backend,
@@ -86,6 +122,8 @@ impl Window {
             cursor_position: (0.0, 0.0),
             cursor_inside: false,
             input: InputState::default(),
+            configured: false,
+            pending_events: Vec::new(),
         })
     }
 
@@ -113,6 +151,50 @@ impl Window {
         }
         self.cfg = cfg;
         Ok(())
+    }
+
+    /// Applies `cfg` and waits up to five seconds for a native resize/configure event.
+    /// Already-configured windows wait only when geometry-related settings change.
+    /// Events received while waiting are returned by the next call to `poll_events`.
+    pub fn wait_until_configured(&mut self, cfg: WindowCfg) -> Result<(), String> {
+        let waits_for_reconfigure = cfg.fullscreen != self.cfg.fullscreen
+            || cfg.resizable != self.cfg.resizable
+            || cfg.borderless != self.cfg.borderless
+            || cfg.minimized != self.cfg.minimized
+            || cfg.maximized != self.cfg.maximized;
+        if !waits_for_reconfigure && self.configured {
+            return self.apply_cfg(cfg);
+        }
+        let mut deferred_events = Vec::new();
+
+        if waits_for_reconfigure {
+            loop {
+                match self.poll_events() {
+                    Ok(events) if events.is_empty() => break,
+                    Ok(events) => deferred_events.extend(events),
+                    Err(error) => {
+                        self.pending_events.extend(deferred_events);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        if let Err(error) = self.apply_cfg(cfg) {
+            self.pending_events.extend(deferred_events);
+            return Err(error);
+        }
+
+        let result = wait_for_native_configure(Duration::from_secs(5), || {
+            let events = self.poll_events()?;
+            let configured = events
+                .iter()
+                .any(|event| matches!(event, super::event::Event::Resized { .. }));
+            deferred_events.extend(events);
+            Ok(configured)
+        });
+        self.pending_events.extend(deferred_events);
+        result
     }
 
     /// Requests minimization through the native backend.
@@ -152,6 +234,11 @@ impl Window {
     /// Marks the window as ready to close; the owner should stop rendering and drop it.
     pub fn request_close(&mut self) {
         self.cfg.should_close = true;
+    }
+
+    /// Returns whether this window uses native Wayland, whose key events carry evdev codes.
+    pub fn is_wayland(&self) -> bool {
+        self.backend.is_wayland()
     }
 
     pub fn input_state(&self) -> &InputState {
@@ -212,9 +299,9 @@ impl Window {
 
     pub fn poll_events(&mut self) -> Result<Vec<super::event::Event>, String> {
         self.input.begin_frame();
-        let events = self.backend.poll_events()?;
-        let events: Vec<super::event::Event> =
-            events.into_iter().map(super::event::from_native).collect();
+        let native_events = self.backend.poll_events()?;
+        let mut events = std::mem::take(&mut self.pending_events);
+        events.extend(native_events.into_iter().map(super::event::from_native));
         for event in &events {
             self.input.apply(event);
             match event {
@@ -222,6 +309,7 @@ impl Window {
                 super::event::Event::Resized { width, height } => {
                     self.size = (*width, *height);
                     self.framebuffer_size = (*width, *height);
+                    self.configured = true;
                 }
                 super::event::Event::WindowMoved { x, y } => self.position = (*x, *y),
                 super::event::Event::FocusChanged { focused } => self.cfg.focused = *focused,
@@ -234,5 +322,61 @@ impl Window {
             }
         }
         Ok(events)
+    }
+}
+
+fn wait_for_native_configure<F>(timeout: Duration, mut poll: F) -> Result<(), String>
+where
+    F: FnMut() -> Result<bool, String>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if poll()? {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for window configuration".into());
+        }
+        std::thread::sleep(Duration::from_millis(10).min(remaining));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_application_id, wait_for_native_configure};
+    use std::time::Duration;
+
+    #[test]
+    fn application_id_defaults_to_vagus() {
+        assert_eq!(resolve_application_id(None).unwrap(), "vagus");
+    }
+
+    #[test]
+    fn application_id_preserves_custom_value() {
+        assert_eq!(
+            resolve_application_id(Some("org.example.product")).unwrap(),
+            "org.example.product"
+        );
+    }
+
+    #[test]
+    fn configure_wait_returns_when_native_resize_arrives() {
+        let mut polls = 0;
+        wait_for_native_configure(Duration::from_secs(1), || {
+            polls += 1;
+            Ok(polls == 2)
+        })
+        .unwrap();
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn configure_wait_times_out_without_native_resize() {
+        let result = wait_for_native_configure(Duration::ZERO, || Ok(false));
+        assert_eq!(
+            result.unwrap_err(),
+            "timed out waiting for window configuration"
+        );
     }
 }

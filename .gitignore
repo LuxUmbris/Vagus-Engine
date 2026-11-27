@@ -6,3 +6,5 @@ cache
 .o
 .lib
 .a*
+Cargo.lock
+*editor*

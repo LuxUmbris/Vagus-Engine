@@ -142,6 +142,45 @@ fn game_scene_2d_steps_ecs_collisions_in_place() {
 }
 
 #[test]
+fn game_scene_2d_kinematic_motion_stops_at_a_static_wall() {
+    let mut scene = GameScene2D::with_capacity(3).unwrap();
+    let point = |x, y| Vec2 { x, y };
+    let wall = Hitbox2D::rectangular_at(
+        point(-0.5, -10.0),
+        point(0.5, -10.0),
+        point(0.5, 10.0),
+        point(-0.5, 10.0),
+        point(10.0, 0.0),
+    );
+    for (shape, mass) in [
+        (Hitbox2D::circle(1.0, point(0.0, 0.0)), 0.0),
+        (wall, 0.0),
+        (Hitbox2D::circle(1.0, point(4.0, 0.0)), 2.0),
+    ] {
+        let mut object = GameObject2D::default();
+        *object.physics_object_mut() = PhysicsObject2D::new(shape, mass, 0.0, 0.0, point(0.0, 0.0));
+        scene.objects_mut().push(object).unwrap();
+    }
+
+    let moved = scene.move_kinematic_body(0, point(20.0, 0.0)).unwrap();
+    assert_eq!(moved, point(8.5, 0.0));
+    assert_eq!(scene.physics_object(0).unwrap().position(), moved);
+    assert_eq!(
+        scene.physics_object(1).unwrap().position(),
+        point(10.0, 0.0)
+    );
+    assert_eq!(scene.physics_object(2).unwrap().position(), point(4.0, 0.0));
+    assert_eq!(
+        scene.move_kinematic_body(0, point(0.0, 4.0)).unwrap(),
+        point(0.0, 4.0)
+    );
+    assert!(scene.move_kinematic_body(0, point(f32::NAN, 0.0)).is_err());
+    assert!(scene.move_kinematic_body(0, point(100_000.0, 0.0)).is_err());
+    assert!(scene.move_kinematic_body(2, point(1.0, 0.0)).is_err());
+    assert_eq!(scene.physics_object(0).unwrap().position(), point(8.5, 4.0));
+}
+
+#[test]
 fn game_scene_3d_integrates_physics_objects_in_ecs() {
     let mut scene = GameScene3D::with_capacity(1).unwrap();
     let mut object = GameObject3D::default();
@@ -220,14 +259,20 @@ fn game_scene_3d_physics_motion_updates_render_transform() {
     scene.step_physics(0.5, 0.0).unwrap();
 
     let moved = scene.objects().get_cloned(0).unwrap();
-    assert_eq!(
-        moved.transform().transform_point([0.0, 0.0, 0.0]).unwrap(),
-        [2.0, 1.5, 3.25]
-    );
-    assert_eq!(
-        moved.transform().transform_point([1.0, 0.0, 0.0]).unwrap(),
-        [4.0, 1.5, 3.25]
-    );
+    // Substeps accumulate floating-point translation rounding.
+    for (point, expected) in [
+        ([0., 0., 0.], [2., 1.5, 3.25]),
+        ([1., 0., 0.], [4., 1.5, 3.25]),
+    ] {
+        let actual = moved.transform().transform_point(point).unwrap();
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-5),
+            "{actual:?} != {expected:?}"
+        );
+    }
 }
 
 #[test]

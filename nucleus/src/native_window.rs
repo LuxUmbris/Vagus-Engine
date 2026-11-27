@@ -14,31 +14,56 @@
 use crate::{Event, WindowBackend, WindowHandle};
 
 impl WindowHandle {
-    pub fn create(title: &str, width: u32, height: u32) -> Result<Self, String> {
+    /// Returns whether this window was opened on the native Wayland backend.
+    pub fn is_wayland(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(&self.backend, WindowBackend::LinuxWayland(_))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub fn create(
+        title: &str,
+        width: u32,
+        height: u32,
+        application_id: &str,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
             let wayland_first = std::env::var_os("WAYLAND_DISPLAY").is_some();
             let backend = if wayland_first {
-                match crate::linux::wayland::Window::create_window(title, width, height) {
+                match crate::linux::wayland::Window::create_window(
+                    title,
+                    width,
+                    height,
+                    application_id,
+                ) {
                     Ok(window) => Ok(WindowBackend::LinuxWayland(window)),
-                    Err(wayland_error) => {
-                        crate::linux::x11::Window::create_window(title, width, height)
-                            .map(WindowBackend::LinuxX11)
-                            .map_err(|x11_error| {
-                                format!("Wayland: {wayland_error}; X11: {x11_error}")
-                            })
-                    }
+                    Err(wayland_error) => crate::linux::x11::Window::create_window(
+                        title,
+                        width,
+                        height,
+                        application_id,
+                    )
+                    .map(WindowBackend::LinuxX11)
+                    .map_err(|x11_error| format!("Wayland: {wayland_error}; X11: {x11_error}")),
                 }
             } else {
-                match crate::linux::x11::Window::create_window(title, width, height) {
+                match crate::linux::x11::Window::create_window(title, width, height, application_id)
+                {
                     Ok(window) => Ok(WindowBackend::LinuxX11(window)),
-                    Err(x11_error) => {
-                        crate::linux::wayland::Window::create_window(title, width, height)
-                            .map(WindowBackend::LinuxWayland)
-                            .map_err(|wayland_error| {
-                                format!("X11: {x11_error}; Wayland: {wayland_error}")
-                            })
-                    }
+                    Err(x11_error) => crate::linux::wayland::Window::create_window(
+                        title,
+                        width,
+                        height,
+                        application_id,
+                    )
+                    .map(WindowBackend::LinuxWayland)
+                    .map_err(|wayland_error| format!("X11: {x11_error}; Wayland: {wayland_error}")),
                 }
             };
             return backend
@@ -52,7 +77,8 @@ impl WindowHandle {
                 i32::try_from(width).map_err(|_| "window width exceeds the Windows API limit")?;
             let height =
                 i32::try_from(height).map_err(|_| "window height exceeds the Windows API limit")?;
-            let backend = crate::windows::Window::create_window(title, width, height)?;
+            let backend =
+                crate::windows::Window::create_window(title, width, height, application_id)?;
             return Ok(Self {
                 backend: WindowBackend::Windows(backend),
             });
@@ -60,7 +86,7 @@ impl WindowHandle {
 
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
-            let _ = (title, width, height);
+            let _ = (title, width, height, application_id);
             Err("Window creation is not supported on this platform".into())
         }
     }

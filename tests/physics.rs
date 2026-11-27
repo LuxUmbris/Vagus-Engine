@@ -362,6 +362,383 @@ fn physics_objects_integrate_dimension_correct_velocity() {
 }
 
 #[test]
+fn physics_objects_keep_independent_rotation_axis_flags() {
+    let mut object_2d = PhysicsObject2D::default();
+    assert_eq!(object_2d.rotatable, [false; 3]);
+    object_2d.rotatable = [true, false, true];
+    let mut world_2d = PhysicsWorld2D::with_growable_capacity(1).unwrap();
+    world_2d.add(object_2d).unwrap();
+    assert_eq!(
+        world_2d.get_cloned(0).unwrap().rotatable,
+        [true, false, true]
+    );
+
+    let mut object_3d = PhysicsObject3D::default();
+    assert_eq!(object_3d.rotatable, [false; 3]);
+    object_3d.rotatable = [false, true, true];
+    let mut world_3d = PhysicsWorld3D::with_growable_capacity(1).unwrap();
+    world_3d.add(object_3d).unwrap();
+    assert_eq!(
+        world_3d.get_cloned(0).unwrap().rotatable,
+        [false, true, true]
+    );
+}
+
+#[test]
+fn two_dimensional_rotation_uses_only_the_z_axis_flag() {
+    let mut object = PhysicsObject2D::new(
+        Hitbox2D::rectangular(
+            point(-2.0, -1.0),
+            point(2.0, -1.0),
+            point(2.0, 1.0),
+            point(-2.0, 1.0),
+        ),
+        1.0,
+        0.5,
+        0.0,
+        point(0.0, 0.0),
+    );
+    object.angular_velocity = std::f32::consts::FRAC_PI_2;
+    let unrotated = object.hitbox.clone();
+
+    object.rotatable = [true, false, false];
+    object.integrate(1.0);
+    assert_eq!(object.hitbox, unrotated);
+
+    object.rotatable = [false, false, true];
+    object.integrate(1.0);
+    assert_ne!(object.hitbox, unrotated);
+}
+
+#[test]
+fn off_center_frictional_contact_generates_angular_velocity() {
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-1.0, -1.0),
+            point(1.0, -1.0),
+            point(1.0, 1.0),
+            point(-1.0, 1.0),
+            point(0.0, 0.25),
+        ),
+        1.0,
+        0.0,
+        0.0,
+        point(4.0, 2.0),
+    );
+    body.rotatable[2] = true;
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-5.0, -0.5),
+            point(5.0, -0.5),
+            point(5.0, 0.5),
+            point(-5.0, 0.5),
+            point(0.0, 1.5),
+        ),
+        0.0,
+        0.0,
+        0.0,
+        point(0.0, 0.0),
+    );
+
+    let mut locked_body = body.clone();
+    locked_body.rotatable[2] = false;
+    let mut locked_floor = floor.clone();
+    assert!(locked_body.resolve_collision(&mut locked_floor, 0.8));
+    assert_eq!(locked_body.angular_velocity, 0.0);
+
+    assert!(body.resolve_collision(&mut floor, 0.8));
+    assert_ne!(body.angular_velocity, 0.0);
+}
+
+#[test]
+fn small_frictional_kick_generates_restrained_angular_velocity() {
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-1.0, -1.0),
+            point(1.0, -1.0),
+            point(1.0, 1.0),
+            point(-1.0, 1.0),
+            point(0.0, 0.25),
+        ),
+        1.0,
+        0.0,
+        0.0,
+        point(0.1, 0.1),
+    );
+    body.rotatable[2] = true;
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-5.0, -0.5),
+            point(5.0, -0.5),
+            point(5.0, 0.5),
+            point(-5.0, 0.5),
+            point(0.0, 1.5),
+        ),
+        0.0,
+        0.0,
+        0.0,
+        point(0.0, 0.0),
+    );
+
+    assert!(body.resolve_collision(&mut floor, 0.8));
+    assert!(
+        body.angular_velocity.abs() <= 0.08,
+        "small contact kick produced {} rad/s",
+        body.angular_velocity
+    );
+}
+
+#[test]
+fn centered_normal_contact_does_not_generate_angular_velocity() {
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-1.0, -1.0),
+            point(1.0, -1.0),
+            point(1.0, 1.0),
+            point(-1.0, 1.0),
+            point(0.0, 0.25),
+        ),
+        1.0,
+        0.0,
+        0.0,
+        point(0.0, 2.0),
+    );
+    body.rotatable[2] = true;
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-5.0, -0.5),
+            point(5.0, -0.5),
+            point(5.0, 0.5),
+            point(-5.0, 0.5),
+            point(0.0, 1.5),
+        ),
+        0.0,
+        0.0,
+        0.0,
+        point(0.0, 0.0),
+    );
+
+    assert!(body.resolve_collision(&mut floor, 0.8));
+    assert_eq!(body.angular_velocity, 0.0);
+}
+
+#[test]
+fn off_center_frictional_elastic_impact_does_not_gain_kinetic_energy() {
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-1.0, -1.0),
+            point(1.0, -1.0),
+            point(1.0, 1.0),
+            point(-1.0, 1.0),
+            point(0.0, 0.25),
+        ),
+        1.0,
+        1.0,
+        0.0,
+        point(-0.1, 0.1),
+    );
+    body.rotatable[2] = true;
+    body.hitbox.rotate_by(0.25);
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-5.0, -0.5),
+            point(5.0, -0.5),
+            point(5.0, 0.5),
+            point(-5.0, 0.5),
+            point(0.0, 1.5),
+        ),
+        0.0,
+        1.0,
+        0.0,
+        point(0.0, 0.0),
+    );
+    let moment_of_inertia = 2.0 / 3.0;
+    let initial_energy =
+        0.5 * body.mass * (f64::from(body.velocity.x).powi(2) + f64::from(body.velocity.y).powi(2))
+            + 0.5 * moment_of_inertia * f64::from(body.angular_velocity).powi(2);
+
+    assert!(body.resolve_collision(&mut floor, 0.8));
+
+    let final_energy =
+        0.5 * body.mass * (f64::from(body.velocity.x).powi(2) + f64::from(body.velocity.y).powi(2))
+            + 0.5 * moment_of_inertia * f64::from(body.angular_velocity).powi(2);
+    assert!(
+        final_energy <= initial_energy + 1e-7,
+        "frictional elastic impact gained energy: {initial_energy} -> {final_energy}"
+    );
+}
+
+#[test]
+fn rotated_polygon_contact_reduces_downward_center_of_mass_speed() {
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-1.0, -1.0),
+            point(1.0, -1.0),
+            point(1.0, 1.0),
+            point(-1.0, 1.0),
+            point(0.0, 0.25),
+        ),
+        1.0,
+        0.0,
+        0.0,
+        point(0.0, 2.0),
+    );
+    body.rotatable[2] = true;
+    body.hitbox.rotate_by(0.25);
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-5.0, -0.5),
+            point(5.0, -0.5),
+            point(5.0, 0.5),
+            point(-5.0, 0.5),
+            point(0.0, 1.5),
+        ),
+        0.0,
+        0.0,
+        0.0,
+        point(0.0, 0.0),
+    );
+
+    assert!(floor.resolve_collision(&mut body, 0.45));
+    assert!(
+        body.velocity.y.abs() < 1.0,
+        "downward speed remained too high: {}",
+        body.velocity.y
+    );
+}
+
+#[test]
+fn wide_static_floor_contact_does_not_create_off_center_spin() {
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-1000.0, -10.0),
+            point(1000.0, -10.0),
+            point(1000.0, 10.0),
+            point(-1000.0, 10.0),
+            point(0.0, 10.0),
+        ),
+        0.0,
+        0.0,
+        0.0,
+        point(0.0, 0.0),
+    );
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-10.0, -10.0),
+            point(10.0, -10.0),
+            point(10.0, 10.0),
+            point(-10.0, 10.0),
+            point(100.0, -8.0),
+        ),
+        1.0,
+        0.0,
+        0.0,
+        point(0.0, 2.0),
+    );
+    body.rotatable[2] = true;
+
+    assert!(floor.resolve_collision(&mut body, 0.0));
+    assert!(
+        body.angular_velocity.abs() < 0.00001,
+        "centered landing gained spin: {} rad/s",
+        body.angular_velocity
+    );
+}
+
+#[test]
+fn damped_rotated_box_settles_on_static_floor() {
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-35.0, -35.0),
+            point(35.0, -35.0),
+            point(35.0, 35.0),
+            point(-35.0, 35.0),
+            point(480.0, 120.0),
+        ),
+        1.0,
+        0.1,
+        0.0,
+        point(35.0, 0.0),
+    );
+    body.rotatable[2] = true;
+    body.hitbox.rotate_by(0.25);
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-460.0, -14.0),
+            point(460.0, -14.0),
+            point(460.0, 14.0),
+            point(-460.0, 14.0),
+            point(480.0, 600.0),
+        ),
+        0.0,
+        0.1,
+        0.0,
+        point(0.0, 0.0),
+    );
+    let delta_time = 0.016;
+    let air_damping = (-2.0_f32 * delta_time).exp();
+
+    for _ in 0..720 {
+        assert!(body.apply_force(point(0.0, 900.0), delta_time));
+        body.velocity = body.velocity * air_damping;
+        body.angular_velocity *= air_damping;
+        body.integrate(delta_time);
+        body.resolve_collision(&mut floor, 0.45);
+    }
+
+    assert!(
+        body.velocity.x.hypot(body.velocity.y) < 10.0,
+        "box did not settle: velocity {:?}",
+        body.velocity
+    );
+    assert!(
+        body.angular_velocity.abs() < 0.2,
+        "box kept spinning: {} rad/s",
+        body.angular_velocity
+    );
+}
+
+#[test]
+fn ground_friction_brakes_existing_spin_during_normal_contact() {
+    let mut body = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-1.0, -1.0),
+            point(1.0, -1.0),
+            point(1.0, 1.0),
+            point(-1.0, 1.0),
+            point(0.0, 0.25),
+        ),
+        1.0,
+        0.0,
+        0.0,
+        point(0.0, 0.1),
+    );
+    body.rotatable[2] = true;
+    body.angular_velocity = 8.0;
+    let mut floor = PhysicsObject2D::new(
+        Hitbox2D::rectangular_at(
+            point(-5.0, -0.5),
+            point(5.0, -0.5),
+            point(5.0, 0.5),
+            point(-5.0, 0.5),
+            point(0.0, 1.5),
+        ),
+        0.0,
+        0.0,
+        0.0,
+        point(0.0, 0.0),
+    );
+
+    assert!(body.resolve_collision(&mut floor, 0.8));
+
+    assert!(
+        body.angular_velocity.abs() < 8.0,
+        "ground friction did not brake spin: {} rad/s",
+        body.angular_velocity
+    );
+}
+
+#[test]
 fn physics_world_replaces_bodies_and_returns_input_for_missing_rows() {
     let original = PhysicsObject2D::new(
         Hitbox2D::circle(0.5, point(0.0, 0.0)),

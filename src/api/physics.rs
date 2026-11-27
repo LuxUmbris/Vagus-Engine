@@ -18,6 +18,9 @@ use crate::{
 use hitbox::Hitbox;
 use std::io;
 
+mod gameplay;
+pub use gameplay::{CollisionFilter, QueryFilter, RayHit, TriggerEvent, TriggerPhase};
+
 pub mod hitbox {
     use crate::essential::collections::StableVec;
     use crate::math::{MathVec, Vec2, Vec3};
@@ -32,12 +35,34 @@ pub mod hitbox {
 
     #[derive(Debug, Clone, PartialEq)]
     pub enum Hitbox2D {
-        Rectangular(Vec2, Vec2, Vec2, Vec2, /* Origin for rotation */ Vec2),
-        Triangular(Vec2, Vec2, Vec2, /* Origin */ Vec2),
+        Rectangular(
+            Vec2,
+            Vec2,
+            Vec2,
+            Vec2,
+            /// origin for rotation
+            Vec2,
+            /// bounding radius
+            f32,
+        ),
+        Triangular(
+            Vec2,
+            Vec2,
+            Vec2,
+            /// origin
+            Vec2,
+            /// bounding radius
+            f32,
+        ),
         /// radius, origin
         Circle(f32, Vec2),
         /// edges, origin
-        Polygon(StableVec<Vec2>, Vec2),
+        Polygon(
+            StableVec<Vec2>,
+            Vec2,
+            /// bounding radius
+            f32,
+        ),
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -231,7 +256,19 @@ pub mod hitbox {
                 Vec2 { x: 0.0, y: 0.0 },
                 Vec2 { x: 0.0, y: 0.0 },
                 Vec2 { x: 0.0, y: 0.0 },
+                0.0,
             )
+        }
+
+        fn bounding_radius<'a>(edges: impl IntoIterator<Item = &'a Vec2>, origin: Vec2) -> f32 {
+            edges
+                .into_iter()
+                .map(|v| {
+                    let delta = *v - origin;
+                    delta.x * delta.x + delta.y * delta.y
+                })
+                .fold(0.0_f32, f32::max)
+                .sqrt()
         }
 
         pub fn rectangular(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Self {
@@ -239,7 +276,14 @@ pub mod hitbox {
         }
 
         pub fn rectangular_at(a: Vec2, b: Vec2, c: Vec2, d: Vec2, origin: Vec2) -> Self {
-            Self::Rectangular(a, b, c, d, origin)
+            Self::Rectangular(
+                a,
+                b,
+                c,
+                d,
+                origin,
+                Self::bounding_radius(&[a, b, c, d], origin),
+            )
         }
 
         pub fn triangular(a: Vec2, b: Vec2, c: Vec2) -> Self {
@@ -247,7 +291,7 @@ pub mod hitbox {
         }
 
         pub fn triangular_at(a: Vec2, b: Vec2, c: Vec2, origin: Vec2) -> Self {
-            Self::Triangular(a, b, c, origin)
+            Self::Triangular(a, b, c, origin, Self::bounding_radius(&[a, b, c], origin))
         }
 
         pub fn circle(radius: f32, center: Vec2) -> Self {
@@ -259,7 +303,11 @@ pub mod hitbox {
         }
 
         pub fn polygon_at(edges: StableVec<Vec2>, origin: Vec2) -> Self {
-            Self::Polygon(edges, origin)
+            Self::Polygon(
+                edges.clone(),
+                origin,
+                Self::bounding_radius(edges.iter(), origin),
+            )
         }
 
         pub fn translate_by(&mut self, offset: Vec2) {
@@ -267,9 +315,9 @@ pub mod hitbox {
                 return;
             }
             match self {
-                Self::Rectangular(_, _, _, _, origin)
-                | Self::Triangular(_, _, _, origin)
-                | Self::Polygon(_, origin) => {
+                Self::Rectangular(_, _, _, _, origin, _)
+                | Self::Triangular(_, _, _, origin, _)
+                | Self::Polygon(_, origin, _) => {
                     let translated = Vec2 {
                         x: origin.x + offset.x,
                         y: origin.y + offset.y,
@@ -290,21 +338,56 @@ pub mod hitbox {
             }
         }
 
+        /// Rotates polygon vertices around the hitbox origin by `angle` radians.
+        pub fn rotate_by(&mut self, angle: f32) {
+            if !angle.is_finite() {
+                return;
+            }
+            let (sin, cos) = angle.sin_cos();
+            let rotate_point = |point: &mut Vec2| {
+                let rotated = Vec2 {
+                    x: point.x * cos - point.y * sin,
+                    y: point.x * sin + point.y * cos,
+                };
+                if rotated.x.is_finite() && rotated.y.is_finite() {
+                    *point = rotated;
+                }
+            };
+            match self {
+                Self::Rectangular(a, b, c, d, _, _) => {
+                    for point in [a, b, c, d] {
+                        rotate_point(point);
+                    }
+                }
+                Self::Triangular(a, b, c, _, _) => {
+                    for point in [a, b, c] {
+                        rotate_point(point);
+                    }
+                }
+                Self::Polygon(points, _, _) => {
+                    for point in points.iter_mut() {
+                        rotate_point(point);
+                    }
+                }
+                Self::Circle(_, _) => {}
+            }
+        }
+
         /// Returns the world-space origin used to translate this hitbox.
         pub fn origin(&self) -> Vec2 {
             match self {
-                Self::Rectangular(_, _, _, _, origin)
-                | Self::Triangular(_, _, _, origin)
-                | Self::Polygon(_, origin) => *origin,
+                Self::Rectangular(_, _, _, _, origin, _)
+                | Self::Triangular(_, _, _, origin, _)
+                | Self::Polygon(_, origin, _) => *origin,
                 Self::Circle(_, center) => *center,
             }
         }
 
         pub(super) fn broadphase_bounds(&self) -> Option<[(f64, f64); 3]> {
             match self {
-                Self::Rectangular(a, b, c, d, origin) => bounds2([*a, *b, *c, *d], *origin),
-                Self::Triangular(a, b, c, origin) => bounds2([*a, *b, *c], *origin),
-                Self::Polygon(points, origin) => bounds2(points.iter().copied(), *origin),
+                Self::Rectangular(a, b, c, d, origin, _) => bounds2([*a, *b, *c, *d], *origin),
+                Self::Triangular(a, b, c, origin, _) => bounds2([*a, *b, *c], *origin),
+                Self::Polygon(points, origin, _) => bounds2(points.iter().copied(), *origin),
                 Self::Circle(radius, center)
                     if radius.is_finite()
                         && *radius >= 0.0
@@ -396,35 +479,107 @@ pub mod hitbox {
         any.then_some([(min[0], max[0]), (min[1], max[1]), (min[2], max[2])])
     }
 
-    fn vertices(shape: &Hitbox2D) -> Option<Vec<Vec2>> {
-        let points: Vec<Vec2> = match shape {
-            Hitbox2D::Rectangular(a, b, c, d, origin) => [*a, *b, *c, *d]
-                .into_iter()
-                .map(|point| Vec2 {
-                    x: point.x + origin.x,
-                    y: point.y + origin.y,
-                })
-                .collect(),
-            Hitbox2D::Triangular(a, b, c, origin) => [*a, *b, *c]
-                .into_iter()
-                .map(|point| Vec2 {
-                    x: point.x + origin.x,
-                    y: point.y + origin.y,
-                })
-                .collect(),
-            Hitbox2D::Polygon(points, origin) => points
-                .iter()
-                .map(|point| Vec2 {
-                    x: point.x + origin.x,
-                    y: point.y + origin.y,
-                })
-                .collect(),
-            Hitbox2D::Circle(..) => return None,
-        };
-        if points.len() < 3 || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
-            return None;
+    // Keep the common world-space vertex arrays inline; arbitrary polygons can spill to the heap.
+    enum Vertices2D {
+        Rectangle([Vec2; 4]),
+        Triangle([Vec2; 3]),
+        Polygon(Vec<Vec2>),
+    }
+
+    impl Vertices2D {
+        fn as_slice(&self) -> &[Vec2] {
+            match self {
+                Self::Rectangle(points) => points,
+                Self::Triangle(points) => points,
+                Self::Polygon(points) => points,
+            }
         }
-        Some(points)
+    }
+
+    fn sat_vertices(shape: &Hitbox2D) -> Option<Vertices2D> {
+        let to_world = |origin: Vec2| {
+            move |point: Vec2| Vec2 {
+                x: point.x + origin.x,
+                y: point.y + origin.y,
+            }
+        };
+        let points = match shape {
+            Hitbox2D::Rectangular(a, b, c, d, origin, _) => {
+                Vertices2D::Rectangle([*a, *b, *c, *d].map(to_world(*origin)))
+            }
+            Hitbox2D::Triangular(a, b, c, origin, _) => {
+                Vertices2D::Triangle([*a, *b, *c].map(to_world(*origin)))
+            }
+            Hitbox2D::Polygon(points, origin, _) if points.len() >= 3 => {
+                Vertices2D::Polygon(points.iter().copied().map(to_world(*origin)).collect())
+            }
+            Hitbox2D::Polygon(..) | Hitbox2D::Circle(..) => return None,
+        };
+        points
+            .as_slice()
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+            .then_some(points)
+    }
+
+    pub(super) fn vertices(shape: &Hitbox2D) -> Option<Vec<Vec2>> {
+        Some(match sat_vertices(shape)? {
+            Vertices2D::Rectangle(points) => points.to_vec(),
+            Vertices2D::Triangle(points) => points.to_vec(),
+            Vertices2D::Polygon(points) => points,
+        })
+    }
+
+    enum Projection2D<'a> {
+        Polygon(&'a [Vec2]),
+        Circle { center: Vec2, radius: f64 },
+    }
+
+    impl<'a> Projection2D<'a> {
+        fn new(shape: &Hitbox2D, points: Option<&'a Vertices2D>) -> Option<Self> {
+            if let Some(points) = points {
+                Some(Self::Polygon(points.as_slice()))
+            } else {
+                Some(Self::Circle {
+                    center: circle_center(shape)?,
+                    radius: f64::from(circle_radius(shape)?),
+                })
+            }
+        }
+
+        fn project(&self, axis: Vec2) -> (f64, f64) {
+            match *self {
+                Self::Polygon(points) => project(points, axis),
+                Self::Circle { center, radius } => {
+                    let projected = dot2_wide(center, axis);
+                    (projected - radius, projected + radius)
+                }
+            }
+        }
+
+        fn edge_axes(&self) -> impl Iterator<Item = Vec2> + '_ {
+            let points = match *self {
+                Self::Polygon(points) => points,
+                Self::Circle { .. } => &[],
+            };
+            polygon_axes(points)
+        }
+
+        fn circle_vertex_axis(&self, other: &Self) -> Option<Vec2> {
+            let (center, points) = match (self, other) {
+                (Self::Circle { center, .. }, Self::Polygon(points))
+                | (Self::Polygon(points), Self::Circle { center, .. }) => (*center, *points),
+                _ => return None,
+            };
+            let closest = points.iter().copied().min_by(|left, right| {
+                distance_squared_wide(*left, center)
+                    .total_cmp(&distance_squared_wide(*right, center))
+            })?;
+            normalized_axis(
+                f64::from(closest.x) - f64::from(center.x),
+                f64::from(closest.y) - f64::from(center.y),
+            )
+        }
     }
 
     fn circle_radius(shape: &Hitbox2D) -> Option<f32> {
@@ -509,77 +664,67 @@ pub mod hitbox {
         (min, max)
     }
 
-    fn polygon_axes(points: &[Vec2], axes: &mut Vec<Vec2>) {
-        for index in 0..points.len() {
-            let next = points[(index + 1) % points.len()];
+    fn polygon_axes(points: &[Vec2]) -> impl Iterator<Item = Vec2> + '_ {
+        (0..points.len()).filter_map(|index| {
+            let next = if index + 1 == points.len() {
+                0
+            } else {
+                index + 1
+            };
+            let next = points[next];
             let edge_x = f64::from(next.x) - f64::from(points[index].x);
             let edge_y = f64::from(next.y) - f64::from(points[index].y);
-            if let Some(axis) = normalized_axis(-edge_y, edge_x) {
-                axes.push(axis);
-            }
-        }
+            normalized_axis(-edge_y, edge_x)
+        })
     }
 
-    fn minimum_translation(a: &Hitbox2D, b: &Hitbox2D) -> Option<Vec2> {
+    fn bounding_radius2(shape: &Hitbox2D) -> Option<f64> {
+        let radius = match shape {
+            Hitbox2D::Rectangular(_, _, _, _, _, radius)
+            | Hitbox2D::Triangular(_, _, _, _, radius)
+            | Hitbox2D::Polygon(_, _, radius)
+            | Hitbox2D::Circle(radius, _) => *radius,
+        };
+        (radius.is_finite() && radius >= 0.0).then_some(f64::from(radius))
+    }
+
+    fn bounding_spheres_disjoint2(a: &Hitbox2D, b: &Hitbox2D) -> bool {
+        let (Some(radius_a), Some(radius_b)) = (bounding_radius2(a), bounding_radius2(b)) else {
+            return false;
+        };
+        let origin_a = a.origin();
+        let origin_b = b.origin();
+        if !origin_a.x.is_finite()
+            || !origin_a.y.is_finite()
+            || !origin_b.x.is_finite()
+            || !origin_b.y.is_finite()
+        {
+            return false;
+        }
+        let distance = (f64::from(origin_a.x) - f64::from(origin_b.x))
+            .hypot(f64::from(origin_a.y) - f64::from(origin_b.y));
+        distance > radius_a + radius_b
+    }
+
+    pub(super) fn minimum_translation(a: &Hitbox2D, b: &Hitbox2D) -> Option<Vec2> {
+        if bounding_spheres_disjoint2(a, b) {
+            return None;
+        }
         if let Some((intersects, translation)) = circle_circle_result(a, b) {
             return intersects.then_some(translation);
         }
 
-        let a_points = vertices(a);
-        let b_points = vertices(b);
-        if a_points.is_none() && circle_radius(a).is_none()
-            || b_points.is_none() && circle_radius(b).is_none()
-        {
-            return None;
-        }
+        let a_points = sat_vertices(a);
+        let b_points = sat_vertices(b);
 
-        let mut axes = Vec::new();
-        if let Some(points) = &a_points {
-            polygon_axes(points, &mut axes);
-        }
-        if let Some(points) = &b_points {
-            polygon_axes(points, &mut axes);
-        }
+        let a = Projection2D::new(a, a_points.as_ref())?;
+        let b = Projection2D::new(b, b_points.as_ref())?;
 
-        for (circle, points) in [(a, &b_points), (b, &a_points)] {
-            if let (Some(radius), Some(points)) = (circle_radius(circle), points) {
-                let center = circle_center(circle)?;
-                let closest = points.iter().copied().min_by(|left, right| {
-                    distance_squared_wide(*left, center)
-                        .total_cmp(&distance_squared_wide(*right, center))
-                })?;
-                if radius.is_finite() {
-                    let x = f64::from(closest.x) - f64::from(center.x);
-                    let y = f64::from(closest.y) - f64::from(center.y);
-                    if let Some(axis) = normalized_axis(x, y) {
-                        axes.push(axis);
-                    }
-                }
-            }
-        }
-
-        if axes.is_empty() {
-            return None;
-        }
-        let mut best: Option<[f64; 2]> = None;
-
-        for axis in axes {
-            let (a_min, a_max) = if let Some(points) = &a_points {
-                project(points, axis)
-            } else {
-                let radius = circle_radius(a)?;
-                let center = circle_center(a)?;
-                let projected = dot2_wide(center, axis);
-                (projected - f64::from(radius), projected + f64::from(radius))
-            };
-            let (b_min, b_max) = if let Some(points) = &b_points {
-                project(points, axis)
-            } else {
-                let radius = circle_radius(b)?;
-                let center = circle_center(b)?;
-                let projected = dot2_wide(center, axis);
-                (projected - f64::from(radius), projected + f64::from(radius))
-            };
+        let mut best = None;
+        let mut best_length = f64::INFINITY;
+        let mut test_axis = |axis: Vec2| {
+            let (a_min, a_max) = a.project(axis);
+            let (b_min, b_max) = b.project(axis);
             if a_max < b_min || b_max < a_min {
                 return None;
             }
@@ -594,11 +739,18 @@ pub mod hitbox {
                 f64::from(axis.x) * translation,
                 f64::from(axis.y) * translation,
             ];
-            if best.map_or(true, |current| {
-                candidate[0].hypot(candidate[1]) < current[0].hypot(current[1])
-            }) {
+            let length = candidate[0].hypot(candidate[1]);
+            if length < best_length {
+                best_length = length;
                 best = Some(candidate);
             }
+            Some(())
+        };
+        // Keep traversal order: equal-length translations retain the first axis.
+        a.edge_axes().try_for_each(&mut test_axis)?;
+        b.edge_axes().try_for_each(&mut test_axis)?;
+        if let Some(axis) = a.circle_vertex_axis(&b) {
+            test_axis(axis)?;
         }
         let translation = best?;
         let max = f64::from(f32::MAX);
@@ -618,14 +770,13 @@ pub mod hitbox {
     }
 
     pub(super) fn touching_polygon_normal(a: &Hitbox2D, b: &Hitbox2D) -> Option<Vec2> {
-        let a_points = vertices(a)?;
-        let b_points = vertices(b)?;
-        let mut axes = Vec::new();
-        polygon_axes(&a_points, &mut axes);
-        polygon_axes(&b_points, &mut axes);
-        for axis in axes {
-            let (a_min, a_max) = project(&a_points, axis);
-            let (b_min, b_max) = project(&b_points, axis);
+        let a_points = sat_vertices(a)?;
+        let b_points = sat_vertices(b)?;
+        let a_points = a_points.as_slice();
+        let b_points = b_points.as_slice();
+        for axis in polygon_axes(a_points).chain(polygon_axes(b_points)) {
+            let (a_min, a_max) = project(a_points, axis);
+            let (b_min, b_max) = project(b_points, axis);
             if a_max == b_min {
                 return Some(Vec2 {
                     x: -axis.x,
@@ -647,7 +798,8 @@ pub mod hitbox {
         };
         let center = circle_center(circle)?;
         let radius = f64::from(circle_radius(circle)?);
-        let points = vertices(polygon)?;
+        let points = sat_vertices(polygon)?;
+        let points = points.as_slice();
         let mut closest = None;
         let mut nearest_distance = f64::INFINITY;
         for index in 0..points.len() {
@@ -788,7 +940,57 @@ pub mod hitbox {
         }
     }
 
-    fn vertices3(shape: &Hitbox3D) -> Option<Vec<Vec3>> {
+    fn bounding_radius3(shape: &Hitbox3D) -> Option<f64> {
+        if let Some((radius, _)) = sphere3(shape) {
+            return Some(f64::from(radius));
+        }
+        fn points_radius(points: impl Iterator<Item = Vec3>) -> Option<f64> {
+            let mut count = 0;
+            let mut radius = 0.0_f64;
+            for point in points {
+                if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
+                    return None;
+                }
+                radius = radius.max(
+                    f64::from(point.x)
+                        .hypot(f64::from(point.y))
+                        .hypot(f64::from(point.z)),
+                );
+                count += 1;
+            }
+            (count >= 4).then_some(radius)
+        }
+        match shape {
+            Hitbox3D::Quad(a, b, c, d, e, f, g, h, _) => {
+                points_radius([*a, *b, *c, *d, *e, *f, *g, *h].into_iter())
+            }
+            Hitbox3D::Object(points, _) => points_radius(points.iter().copied()),
+            Hitbox3D::Sphere(..) => None,
+        }
+    }
+
+    fn bounding_spheres_disjoint3(a: &Hitbox3D, b: &Hitbox3D) -> bool {
+        let (Some(radius_a), Some(radius_b)) = (bounding_radius3(a), bounding_radius3(b)) else {
+            return false;
+        };
+        let origin_a = a.origin();
+        let origin_b = b.origin();
+        if !origin_a.x.is_finite()
+            || !origin_a.y.is_finite()
+            || !origin_a.z.is_finite()
+            || !origin_b.x.is_finite()
+            || !origin_b.y.is_finite()
+            || !origin_b.z.is_finite()
+        {
+            return false;
+        }
+        let distance = (f64::from(origin_a.x) - f64::from(origin_b.x))
+            .hypot(f64::from(origin_a.y) - f64::from(origin_b.y))
+            .hypot(f64::from(origin_a.z) - f64::from(origin_b.z));
+        distance > radius_a + radius_b
+    }
+
+    pub(super) fn vertices3(shape: &Hitbox3D) -> Option<Vec<Vec3>> {
         let (mut points, origin): (Vec<Vec3>, Vec3) = match shape {
             Hitbox3D::Quad(a, b, c, d, e, f, g, h, origin) => {
                 (vec![*a, *b, *c, *d, *e, *f, *g, *h], *origin)
@@ -837,7 +1039,7 @@ pub mod hitbox {
     }
 
     // Enumerating supporting triples gives a safe triangulation of each convex hull face.
-    fn hull_faces(points: &[Vec3]) -> Option<Vec<[Vec3; 3]>> {
+    pub(super) fn hull_faces(points: &[Vec3]) -> Option<Vec<[Vec3; 3]>> {
         let (minimum, maximum) = points.iter().fold(
             ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
             |(mut min, mut max), point| {
@@ -1205,6 +1407,9 @@ pub mod hitbox {
     }
 
     fn minimum_translation_3d(a: &Hitbox3D, b: &Hitbox3D) -> Option<Vec3> {
+        if bounding_spheres_disjoint3(a, b) {
+            return None;
+        }
         if let (Some((ra, ca)), Some((rb, cb))) = (sphere3(a), sphere3(b)) {
             let delta_x = f64::from(ca.x) - f64::from(cb.x);
             let delta_y = f64::from(ca.y) - f64::from(cb.y);
@@ -1416,9 +1621,212 @@ fn touching_sphere_normal(a: &Hitbox3D, b: &Hitbox3D) -> Option<Vec3> {
     }
 }
 
+fn support_point_from_vertices<F, I>(points: F, origin: Vec2, direction: Vec2) -> Option<Vec2>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = Vec2>,
+{
+    if !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !direction.x.is_finite()
+        || !direction.y.is_finite()
+    {
+        return None;
+    }
+    let mut maximum = None;
+    let mut scale = 0.0_f64;
+    for point in points() {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let projection = f64::from(point.x) * f64::from(direction.x)
+            + f64::from(point.y) * f64::from(direction.y);
+        maximum = Some(maximum.map_or(projection, |value: f64| value.max(projection)));
+        scale = scale.max(f64::from(point.x).hypot(f64::from(point.y)));
+    }
+    let maximum = maximum?;
+    let tolerance = (maximum.abs() * 1.0e-6).max(scale.max(1.0) * 1.0e-2);
+    let mut total_x = 0.0_f64;
+    let mut total_y = 0.0_f64;
+    let mut count = 0_u32;
+    for point in points() {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let projection = f64::from(point.x) * f64::from(direction.x)
+            + f64::from(point.y) * f64::from(direction.y);
+        if maximum - projection <= tolerance {
+            total_x += f64::from(point.x);
+            total_y += f64::from(point.y);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(Vec2 {
+        x: checked_f32(total_x / f64::from(count) + f64::from(origin.x))?,
+        y: checked_f32(total_y / f64::from(count) + f64::from(origin.y))?,
+    })
+}
+
+fn support_point_2d(hitbox: &Hitbox2D, direction: Vec2) -> Option<Vec2> {
+    match hitbox {
+        Hitbox2D::Rectangular(a, b, c, d, origin, _) => {
+            support_point_from_vertices(|| [*a, *b, *c, *d].into_iter(), *origin, direction)
+        }
+        Hitbox2D::Triangular(a, b, c, origin, _) => {
+            support_point_from_vertices(|| [*a, *b, *c].into_iter(), *origin, direction)
+        }
+        Hitbox2D::Polygon(points, origin, _) => {
+            support_point_from_vertices(|| points.iter().copied(), *origin, direction)
+        }
+        Hitbox2D::Circle(radius, center) => {
+            let length = f64::from(direction.x).hypot(f64::from(direction.y));
+            if !radius.is_finite()
+                || *radius < 0.0
+                || !center.x.is_finite()
+                || !center.y.is_finite()
+                || !length.is_finite()
+                || length == 0.0
+            {
+                return None;
+            }
+            Some(Vec2 {
+                x: checked_f32(
+                    f64::from(center.x) + f64::from(*radius) * f64::from(direction.x) / length,
+                )?,
+                y: checked_f32(
+                    f64::from(center.y) + f64::from(*radius) * f64::from(direction.y) / length,
+                )?,
+            })
+        }
+    }
+}
+
+fn collision_contact_point_2d(
+    self_mass: f64,
+    other_mass: f64,
+    self_point: Vec2,
+    other_point: Vec2,
+) -> Vec2 {
+    match (self_mass == 0.0, other_mass == 0.0) {
+        (true, false) => other_point,
+        (false, true) => self_point,
+        _ => Vec2 {
+            x: (self_point.x + other_point.x) * 0.5,
+            y: (self_point.y + other_point.y) * 0.5,
+        },
+    }
+}
+
+fn polygon_moment_of_inertia(mut points: impl Iterator<Item = Vec2>, mass: f64) -> Option<f64> {
+    let first = points.next()?;
+    if !first.x.is_finite() || !first.y.is_finite() {
+        return None;
+    }
+    let mut previous = first;
+    let mut count = 1;
+    let mut twice_area = 0.0_f64;
+    let mut weighted_sum = 0.0_f64;
+    for current in points {
+        if !current.x.is_finite() || !current.y.is_finite() {
+            return None;
+        }
+        let cross = f64::from(previous.x) * f64::from(current.y)
+            - f64::from(current.x) * f64::from(previous.y);
+        let quadratic = f64::from(previous.x).powi(2)
+            + f64::from(previous.x) * f64::from(current.x)
+            + f64::from(current.x).powi(2)
+            + f64::from(previous.y).powi(2)
+            + f64::from(previous.y) * f64::from(current.y)
+            + f64::from(current.y).powi(2);
+        twice_area += cross;
+        weighted_sum += cross * quadratic;
+        previous = current;
+        count += 1;
+    }
+    if count < 3 {
+        return None;
+    }
+    let cross =
+        f64::from(previous.x) * f64::from(first.y) - f64::from(first.x) * f64::from(previous.y);
+    let quadratic = f64::from(previous.x).powi(2)
+        + f64::from(previous.x) * f64::from(first.x)
+        + f64::from(first.x).powi(2)
+        + f64::from(previous.y).powi(2)
+        + f64::from(previous.y) * f64::from(first.y)
+        + f64::from(first.y).powi(2);
+    twice_area += cross;
+    weighted_sum += cross * quadratic;
+    let inertia = mass * weighted_sum / (6.0 * twice_area);
+    (inertia.is_finite() && inertia > 0.0).then_some(inertia)
+}
+
+fn moment_of_inertia_2d(hitbox: &Hitbox2D, mass: f64) -> Option<f64> {
+    if !mass.is_finite() || mass <= 0.0 {
+        return None;
+    }
+    match hitbox {
+        Hitbox2D::Rectangular(a, b, c, d, _, _) => {
+            polygon_moment_of_inertia([*a, *b, *c, *d].into_iter(), mass)
+        }
+        Hitbox2D::Triangular(a, b, c, _, _) => {
+            polygon_moment_of_inertia([*a, *b, *c].into_iter(), mass)
+        }
+        Hitbox2D::Polygon(points, _, _) => polygon_moment_of_inertia(points.iter().copied(), mass),
+        Hitbox2D::Circle(radius, _) if radius.is_finite() && *radius > 0.0 => {
+            let inertia = 0.5 * mass * f64::from(*radius).powi(2);
+            (inertia.is_finite() && inertia > 0.0).then_some(inertia)
+        }
+        Hitbox2D::Circle(..) => None,
+    }
+}
+
+fn inverse_moment_of_inertia_2d(enabled: bool, hitbox: &Hitbox2D, mass: f64) -> f64 {
+    if !enabled {
+        return 0.0;
+    }
+    moment_of_inertia_2d(hitbox, mass)
+        .and_then(|inertia| (inertia > 0.0).then_some(1.0 / inertia))
+        .filter(|inverse| inverse.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn angular_velocity_after_impulse(
+    enabled: bool,
+    mass: f64,
+    angular_velocity: f32,
+    hitbox: &Hitbox2D,
+    contact: Vec2,
+    impulse_x: f64,
+    impulse_y: f64,
+) -> Option<f32> {
+    if !enabled || mass == 0.0 {
+        return Some(angular_velocity);
+    }
+    if !angular_velocity.is_finite() {
+        return None;
+    }
+    let Some(inertia) = moment_of_inertia_2d(hitbox, mass) else {
+        return Some(angular_velocity);
+    };
+    let origin = hitbox.origin();
+    let arm_x = f64::from(contact.x) - f64::from(origin.x);
+    let arm_y = f64::from(contact.y) - f64::from(origin.y);
+    let torque = arm_x * impulse_y - arm_y * impulse_x;
+    checked_f32(f64::from(angular_velocity) + torque / inertia)
+}
+
 #[derive(Debug, Clone, PartialEq, Soa)]
 pub struct PhysicsObject2D {
     pub hitbox: hitbox::Hitbox2D,
+    pub collision: CollisionFilter,
+    /// Whether rotation is enabled around the X, Y, and Z axes, respectively.
+    /// For 2D bodies, only the Z-axis flag applies.
+    pub rotatable: [bool; 3],
+    /// Angular velocity around the 2D Z axis, in radians per second.
+    pub angular_velocity: f32,
     /// Collision mass in kilograms; zero marks this body static.
     pub mass: f64,
     pub elasticity: f64,
@@ -1436,6 +1844,9 @@ impl PhysicsObject2D {
     ) -> Self {
         Self {
             hitbox,
+            collision: CollisionFilter::default(),
+            rotatable: [false; 3],
+            angular_velocity: 0.0,
             mass,
             elasticity,
             plasticity,
@@ -1480,15 +1891,21 @@ impl PhysicsObject2D {
         true
     }
 
-    /// Separates overlapping hitboxes and applies mass-weighted normal and friction impulses.
-    /// `friction` is a finite, nonnegative Coulomb coefficient; angular motion and plasticity
-    /// are not modeled. Invalid or unrepresentable collisions return false
-    /// without changing either object. Exact circle and convex polygon contacts use geometric
+    /// Separates overlapping hitboxes and applies mass-weighted linear and angular impulses.
+    /// `friction` is a finite, nonnegative Coulomb coefficient; plasticity is not modeled.
+    /// Invalid or unrepresentable collisions return false without changing either object.
+    /// Exact circle and convex polygon contacts use geometric
     /// normals; other touching shapes need a contact manifold.
     pub fn resolve_collision(&mut self, other: &mut Self, friction: f32) -> bool {
-        let separation = self.hitbox.separation(&other.hitbox);
+        if !self.collision.resolves(other.collision) {
+            return false;
+        }
+        // Unlike separation(), the SAT result distinguishes a miss from zero translation.
+        let Some(separation) = hitbox::minimum_translation(&self.hitbox, &other.hitbox) else {
+            return false;
+        };
         let zero_separation = separation.x == 0.0 && separation.y == 0.0;
-        let contact_normal = (zero_separation && self.hitbox.intersects(&other.hitbox))
+        let contact_normal = zero_separation
             .then(|| {
                 touching_circle_normal(&self.hitbox, &other.hitbox)
                     .or_else(|| hitbox::touching_circle_poly_normal(&self.hitbox, &other.hitbox))
@@ -1582,15 +1999,72 @@ impl PhysicsObject2D {
             return false;
         }
 
-        let relative_x = f64::from(self_velocity.x) - f64::from(other_velocity.x);
-        let relative_y = f64::from(self_velocity.y) - f64::from(other_velocity.y);
+        let tangent_contact = match (
+            support_point_2d(
+                &self_hitbox,
+                Vec2 {
+                    x: -normal_x as f32,
+                    y: -normal_y as f32,
+                },
+            ),
+            support_point_2d(
+                &other_hitbox,
+                Vec2 {
+                    x: normal_x as f32,
+                    y: normal_y as f32,
+                },
+            ),
+        ) {
+            (Some(self_point), Some(other_point)) => Some(collision_contact_point_2d(
+                self.mass,
+                other.mass,
+                self_point,
+                other_point,
+            )),
+            _ => None,
+        };
+        let (self_arm_x, self_arm_y, other_arm_x, other_arm_y) =
+            tangent_contact.map_or((0.0, 0.0, 0.0, 0.0), |contact| {
+                (
+                    f64::from(contact.x) - f64::from(self_hitbox.origin().x),
+                    f64::from(contact.y) - f64::from(self_hitbox.origin().y),
+                    f64::from(contact.x) - f64::from(other_hitbox.origin().x),
+                    f64::from(contact.y) - f64::from(other_hitbox.origin().y),
+                )
+            });
+        let self_inverse_inertia = if tangent_contact.is_some() {
+            inverse_moment_of_inertia_2d(self.rotatable[2], &self_hitbox, self.mass)
+        } else {
+            0.0
+        };
+        let other_inverse_inertia = if tangent_contact.is_some() {
+            inverse_moment_of_inertia_2d(other.rotatable[2], &other_hitbox, other.mass)
+        } else {
+            0.0
+        };
+        let self_omega = if self.rotatable[2] {
+            f64::from(self.angular_velocity)
+        } else {
+            0.0
+        };
+        let other_omega = if other.rotatable[2] {
+            f64::from(other.angular_velocity)
+        } else {
+            0.0
+        };
+        let relative_x =
+            f64::from(self_velocity.x) - self_omega * self_arm_y - f64::from(other_velocity.x)
+                + other_omega * other_arm_y;
+        let relative_y = f64::from(self_velocity.y) + self_omega * self_arm_x
+            - f64::from(other_velocity.y)
+            - other_omega * other_arm_x;
         let relative_normal_velocity = relative_x * normal_x + relative_y * normal_y;
         if !relative_normal_velocity.is_finite() {
             return false;
         }
-        let tangent_x = relative_x - relative_normal_velocity * normal_x;
-        let tangent_y = relative_y - relative_normal_velocity * normal_y;
-        let tangent_speed = tangent_x.hypot(tangent_y);
+        let tangent_unit_x = -normal_y;
+        let tangent_unit_y = normal_x;
+        let tangent_speed = relative_x * tangent_unit_x + relative_y * tangent_unit_y;
         if !tangent_speed.is_finite() {
             return false;
         }
@@ -1600,54 +2074,119 @@ impl PhysicsObject2D {
         } else {
             0.0
         };
-        let max_friction_impulse = f64::from(friction) * impact_speed / inverse_total;
-        if !max_friction_impulse.is_finite() {
+        let self_normal_arm = self_arm_x * normal_y - self_arm_y * normal_x;
+        let other_normal_arm = other_arm_x * normal_y - other_arm_y * normal_x;
+        let normal_effective_inverse = inverse_total
+            + self_normal_arm.powi(2) * self_inverse_inertia
+            + other_normal_arm.powi(2) * other_inverse_inertia;
+        if !normal_effective_inverse.is_finite() || normal_effective_inverse <= 0.0 {
             return false;
         }
-        let friction_impulse = if tangent_speed > 0.0 {
-            (-tangent_speed / inverse_total).clamp(-max_friction_impulse, max_friction_impulse)
-        } else {
-            0.0
-        };
-        let tangent_unit_x = if tangent_speed > 0.0 {
-            tangent_x / tangent_speed
-        } else {
-            0.0
-        };
-        let tangent_unit_y = if tangent_speed > 0.0 {
-            tangent_y / tangent_speed
-        } else {
-            0.0
-        };
+        let normal_impulse = impact_speed / normal_effective_inverse;
+        if !normal_impulse.is_finite() {
+            return false;
+        }
+        let self_tangent_arm = self_arm_x * tangent_unit_y - self_arm_y * tangent_unit_x;
+        let other_tangent_arm = other_arm_x * tangent_unit_y - other_arm_y * tangent_unit_x;
+        let tangent_effective_inverse = inverse_total
+            + self_tangent_arm.powi(2) * self_inverse_inertia
+            + other_tangent_arm.powi(2) * other_inverse_inertia;
+        if !tangent_effective_inverse.is_finite() || tangent_effective_inverse <= 0.0 {
+            return false;
+        }
+        let normal_tangent_coupling = self_normal_arm * self_tangent_arm * self_inverse_inertia
+            + other_normal_arm * other_tangent_arm * other_inverse_inertia;
+        if !normal_tangent_coupling.is_finite() {
+            return false;
+        }
+        let tangent_speed_after_normal = tangent_speed + normal_tangent_coupling * normal_impulse;
+        let max_friction_impulse = f64::from(friction) * normal_impulse;
+        if !tangent_speed_after_normal.is_finite() || !max_friction_impulse.is_finite() {
+            return false;
+        }
+        let friction_impulse = (-tangent_speed_after_normal / tangent_effective_inverse)
+            .clamp(-max_friction_impulse, max_friction_impulse);
         let Some(self_vx) = velocity_after_delta(
             self_velocity.x,
-            impact_speed * self_share * normal_x + friction_impulse * inverse_self * tangent_unit_x,
+            normal_impulse * inverse_self * normal_x
+                + friction_impulse * inverse_self * tangent_unit_x,
         ) else {
             return false;
         };
         let Some(self_vy) = velocity_after_delta(
             self_velocity.y,
-            impact_speed * self_share * normal_y + friction_impulse * inverse_self * tangent_unit_y,
+            normal_impulse * inverse_self * normal_y
+                + friction_impulse * inverse_self * tangent_unit_y,
         ) else {
             return false;
         };
         let Some(other_vx) = velocity_after_delta(
             other_velocity.x,
-            -impact_speed * other_share * normal_x
+            -normal_impulse * inverse_other * normal_x
                 - friction_impulse * inverse_other * tangent_unit_x,
         ) else {
             return false;
         };
         let Some(other_vy) = velocity_after_delta(
             other_velocity.y,
-            -impact_speed * other_share * normal_y
+            -normal_impulse * inverse_other * normal_y
                 - friction_impulse * inverse_other * tangent_unit_y,
         ) else {
             return false;
         };
 
+        let impulse_x = normal_impulse * normal_x + friction_impulse * tangent_unit_x;
+        let impulse_y = normal_impulse * normal_y + friction_impulse * tangent_unit_y;
+        let (self_angular_velocity, other_angular_velocity) = match (
+            support_point_2d(
+                &self_hitbox,
+                Vec2 {
+                    x: -normal_x as f32,
+                    y: -normal_y as f32,
+                },
+            ),
+            support_point_2d(
+                &other_hitbox,
+                Vec2 {
+                    x: normal_x as f32,
+                    y: normal_y as f32,
+                },
+            ),
+        ) {
+            (Some(self_point), Some(other_point)) => {
+                let contact =
+                    collision_contact_point_2d(self.mass, other.mass, self_point, other_point);
+                let Some(self_angular_velocity) = angular_velocity_after_impulse(
+                    self.rotatable[2],
+                    self.mass,
+                    self.angular_velocity,
+                    &self_hitbox,
+                    contact,
+                    impulse_x,
+                    impulse_y,
+                ) else {
+                    return false;
+                };
+                let Some(other_angular_velocity) = angular_velocity_after_impulse(
+                    other.rotatable[2],
+                    other.mass,
+                    other.angular_velocity,
+                    &other_hitbox,
+                    contact,
+                    -impulse_x,
+                    -impulse_y,
+                ) else {
+                    return false;
+                };
+                (self_angular_velocity, other_angular_velocity)
+            }
+            _ => (self.angular_velocity, other.angular_velocity),
+        };
+
         self.hitbox = self_hitbox;
         other.hitbox = other_hitbox;
+        self.angular_velocity = self_angular_velocity;
+        other.angular_velocity = other_angular_velocity;
         self.velocity = Vec2 {
             x: self_vx,
             y: self_vy,
@@ -1659,8 +2198,8 @@ impl PhysicsObject2D {
         true
     }
 
-    /// Advances dynamic hitboxes; static bodies keep their position and have velocity cleared.
-    /// Negative or non-finite time steps and invalid masses are ignored.
+    /// Advances dynamic hitboxes and enabled Z-axis rotation; static bodies keep their position
+    /// and have linear velocity cleared. Negative or non-finite time steps and invalid masses are ignored.
     pub fn integrate(&mut self, delta_time: f32) {
         if !delta_time.is_finite() || delta_time < 0.0 || !self.mass.is_finite() || self.mass < 0.0
         {
@@ -1674,6 +2213,9 @@ impl PhysicsObject2D {
             x: self.velocity.x * delta_time,
             y: self.velocity.y * delta_time,
         });
+        if self.rotatable[2] && self.angular_velocity.is_finite() {
+            self.hitbox.rotate_by(self.angular_velocity * delta_time);
+        }
     }
 }
 
@@ -1686,6 +2228,9 @@ impl Default for PhysicsObject2D {
                 Vec2 { x: -10.0, y: -10.0 },
                 Vec2 { x: -10.0, y: 10.0 },
             ),
+            collision: CollisionFilter::default(),
+            rotatable: [false; 3],
+            angular_velocity: 0.0,
             mass: 10.0,
             elasticity: 1.5,
             plasticity: 0.0,
@@ -1697,6 +2242,9 @@ impl Default for PhysicsObject2D {
 #[derive(Debug, Clone, PartialEq, Soa)]
 pub struct PhysicsObject3D {
     pub hitbox: hitbox::Hitbox3D,
+    pub collision: CollisionFilter,
+    /// Whether rotation is enabled around the X, Y, and Z axes, respectively.
+    pub rotatable: [bool; 3],
     /// Collision mass in kilograms; zero marks this body static.
     pub mass: f64,
     pub elasticity: f64,
@@ -1714,6 +2262,8 @@ impl PhysicsObject3D {
     ) -> Self {
         Self {
             hitbox,
+            collision: CollisionFilter::default(),
+            rotatable: [false; 3],
             mass,
             elasticity,
             plasticity,
@@ -1773,6 +2323,9 @@ impl PhysicsObject3D {
     /// without changing either object. Exact sphere and convex polygon contacts use geometric
     /// normals; other touching shapes need a contact manifold.
     pub fn resolve_collision(&mut self, other: &mut Self, friction: f32) -> bool {
+        if !self.collision.resolves(other.collision) {
+            return false;
+        }
         let separation = self.hitbox.separation(&other.hitbox);
         let zero_separation = separation.x == 0.0 && separation.y == 0.0 && separation.z == 0.0;
         let contact_normal = (zero_separation && self.hitbox.intersects(&other.hitbox))
@@ -2020,6 +2573,8 @@ impl Default for PhysicsObject3D {
     fn default() -> Self {
         Self {
             hitbox: hitbox::Hitbox3D::new(),
+            collision: CollisionFilter::default(),
+            rotatable: [false; 3],
             mass: 10.0,
             elasticity: 1.5,
             plasticity: 0.0,
@@ -2037,6 +2592,13 @@ pub trait PhysicsBody: Soa + SoaClone {
     fn integrate_body(&mut self, delta_time: f32);
     fn resolve_body_collision(&mut self, other: &mut Self, friction: f32) -> bool;
 
+    fn collision_filter(&self) -> CollisionFilter {
+        CollisionFilter::default()
+    }
+    fn overlaps_body(&self, _other: &Self) -> bool {
+        false
+    }
+
     /// Recommends bounded subdivisions for linear motion before collision checks.
     /// Custom bodies default to one; override when their bounds can tunnel between steps.
     fn recommended_substeps(&self, _delta_time: f32) -> usize {
@@ -2050,6 +2612,12 @@ pub trait PhysicsBody: Soa + SoaClone {
 }
 
 impl PhysicsBody for PhysicsObject2D {
+    fn collision_filter(&self) -> CollisionFilter {
+        self.collision
+    }
+    fn overlaps_body(&self, other: &Self) -> bool {
+        self.hitbox.intersects(&other.hitbox)
+    }
     fn integrate_body(&mut self, delta_time: f32) {
         self.integrate(delta_time);
     }
@@ -2069,6 +2637,12 @@ impl PhysicsBody for PhysicsObject2D {
 }
 
 impl PhysicsBody for PhysicsObject3D {
+    fn collision_filter(&self) -> CollisionFilter {
+        self.collision
+    }
+    fn overlaps_body(&self, other: &Self) -> bool {
+        self.hitbox.intersects(&other.hitbox)
+    }
     fn integrate_body(&mut self, delta_time: f32) {
         self.integrate(delta_time);
     }
@@ -2123,6 +2697,53 @@ fn required_collision_substeps(
     } else {
         (required as usize).max(1)
     }
+}
+
+pub(crate) fn translate_2d<'a, I: Iterator<Item = &'a Hitbox2D>>(
+    hitbox: &mut Hitbox2D,
+    offset: Vec2,
+    obstacles: impl Fn() -> I,
+) -> io::Result<Vec2> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let speed = f64::from(offset.x).hypot(f64::from(offset.y));
+    if !speed.is_finite() {
+        return Err(invalid("kinematic offset must be finite"));
+    }
+    let zero = Vec2 { x: 0.0, y: 0.0 };
+    if speed == 0.0 {
+        return Ok(zero);
+    }
+    let bounds = hitbox
+        .broadphase_bounds()
+        .ok_or_else(|| invalid("kinematic bounds are invalid"))?;
+    let steps = required_collision_substeps(Some(bounds), speed, 1.0, 2);
+    if steps > MAX_PHYSICS_SUBSTEPS {
+        return Err(invalid(
+            "kinematic move exceeds the collision substep budget",
+        ));
+    }
+
+    let start = hitbox.origin();
+    let step = offset / steps as f32;
+    let mut candidate = hitbox.clone();
+    for _ in 0..steps {
+        candidate.translate_by(step);
+        for obstacle in obstacles() {
+            candidate.translate_by(candidate.separation(obstacle));
+        }
+        if candidate.broadphase_bounds().is_none() {
+            return Err(invalid("kinematic position is not representable"));
+        }
+        // Correction against one solid must not leave the body inside another.
+        if obstacles().any(|obstacle| candidate.separation(obstacle) != zero) {
+            break;
+        }
+        if candidate.origin() == hitbox.origin() {
+            break;
+        }
+        hitbox.translate_by(candidate.origin() - hitbox.origin());
+    }
+    Ok(hitbox.origin() - start)
 }
 
 #[derive(Default)]
@@ -2300,9 +2921,21 @@ struct PhysicsRowsRestore<'a, T: PhysicsBody> {
     bodies: &'a mut Ecs<T>,
     scratch: &'a mut Vec<T>,
     scratch_is_ordered: bool,
+    handles: Option<Vec<crate::ecs::EcsRowHandle>>,
 }
 
-impl<T: PhysicsBody> PhysicsRowsRestore<'_, T> {
+impl<'a, T: PhysicsBody> PhysicsRowsRestore<'a, T> {
+    fn new(bodies: &'a mut Ecs<T>, scratch: &'a mut Vec<T>) -> Self {
+        // Moving rows through physics scratch does not logically remove them.
+        let handles = bodies.take_row_handles();
+        Self {
+            bodies,
+            scratch,
+            scratch_is_ordered: false,
+            handles,
+        }
+    }
+
     fn restore(&mut self) {
         if self.scratch_is_ordered {
             self.scratch.reverse();
@@ -2312,6 +2945,9 @@ impl<T: PhysicsBody> PhysicsRowsRestore<'_, T> {
             self.bodies
                 .push(body)
                 .expect("restoring a row must fit the body's existing ECS capacity");
+        }
+        if let Some(handles) = self.handles.take() {
+            self.bodies.restore_row_handles(handles);
         }
     }
 }
@@ -2328,6 +2964,7 @@ pub struct PhysicsStepper<T: PhysicsBody> {
     bounds_scratch: Vec<[(f64, f64); 3]>,
     bounds_tree: BoundsTree,
     candidate_scratch: Vec<usize>,
+    triggers: gameplay::TriggerTracker,
 }
 
 impl<T: PhysicsBody> PhysicsStepper<T> {
@@ -2337,7 +2974,13 @@ impl<T: PhysicsBody> PhysicsStepper<T> {
             bounds_scratch: Vec::new(),
             bounds_tree: BoundsTree::default(),
             candidate_scratch: Vec::new(),
+            triggers: gameplay::TriggerTracker::default(),
         }
+    }
+
+    /// Drains overlap transitions from handle-enabled ECS steps in simulation order.
+    pub fn take_trigger_events(&mut self) -> Vec<TriggerEvent> {
+        self.triggers.take_events()
     }
 }
 
@@ -2377,6 +3020,23 @@ impl<T: PhysicsBody> PhysicsWorld<T> {
         let index = self.bodies.len();
         self.bodies.push(body)?;
         Ok(index)
+    }
+
+    /// Adds a body using stable identity and enables sensor events for this world.
+    pub fn spawn(&mut self, body: T) -> io::Result<crate::ecs::EcsRowHandle> {
+        self.bodies.spawn(body)
+    }
+
+    pub fn despawn(&mut self, body: crate::ecs::EcsRowHandle) -> Option<T> {
+        self.bodies.despawn(body)
+    }
+
+    pub fn body(&self, body: crate::ecs::EcsRowHandle) -> Option<T> {
+        self.bodies.get_cloned(self.bodies.row_index(body)?)
+    }
+
+    pub fn take_trigger_events(&mut self) -> Vec<TriggerEvent> {
+        self.stepper.take_trigger_events()
     }
 
     /// Returns a cloned body at `index`.
@@ -2446,11 +3106,7 @@ impl<T: PhysicsBody> PhysicsStepper<T> {
             .try_reserve(bodies.len())
             .map_err(|error| io::Error::other(error.to_string()))?;
 
-        let mut rows = PhysicsRowsRestore {
-            bodies,
-            scratch: &mut self.scratch,
-            scratch_is_ordered: false,
-        };
+        let mut rows = PhysicsRowsRestore::new(bodies, &mut self.scratch);
         while let Some(body) = rows.bodies.pop() {
             rows.scratch.push(body);
             rows.scratch
@@ -2512,11 +3168,7 @@ impl<T: PhysicsBody> PhysicsStepper<T> {
             self.bounds_tree.clear();
         }
 
-        let mut rows = PhysicsRowsRestore {
-            bodies,
-            scratch: &mut self.scratch,
-            scratch_is_ordered: false,
-        };
+        let mut rows = PhysicsRowsRestore::new(bodies, &mut self.scratch);
         while let Some(body) = rows.bodies.pop() {
             rows.scratch.push(body);
         }
@@ -2585,6 +3237,13 @@ impl<T: PhysicsBody> PhysicsStepper<T> {
                     let (through_first, after_first) = rows.scratch.split_at_mut(first_index + 1);
                     let first = &mut through_first[first_index];
                     let second = &mut after_first[second_index - first_index - 1];
+                    let a = first.collision_filter();
+                    let b = second.collision_filter();
+                    if !a.resolves(b) {
+                        after_second_index = second_index;
+                        refresh_candidates = false;
+                        continue;
+                    }
                     let resolved = first.resolve_body_collision(second, friction);
                     self.bounds_scratch[first_index] = conservative_bounds(first);
                     self.bounds_scratch[second_index] = conservative_bounds(second);
@@ -2602,6 +3261,8 @@ impl<T: PhysicsBody> PhysicsStepper<T> {
                     }
                 }
             }
+            self.triggers
+                .sample(rows.scratch, rows.handles.as_deref(), &self.bounds_scratch);
         }
 
         rows.restore();

@@ -63,7 +63,7 @@ pub(super) fn from_native(event: nucleus::Event) -> Event {
 
 #[cfg(test)]
 mod tests {
-    use super::{from_native, Event, InputState, Key, MouseButton, RawInput};
+    use super::{Event, InputState, Key, MouseButton, RawInput, from_native};
     use nucleus;
 
     #[test]

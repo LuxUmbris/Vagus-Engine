@@ -1,0 +1,11 @@
+[package]
+edition = "2024"
+name = "demo"
+version = "0.1.0"
+
+[features]
+gamepad = ["vagus/gamepad"]
+
+[dependencies]
+rand = "0.10.4"
+vagus = {path = ".."}

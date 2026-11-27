@@ -14,6 +14,7 @@
 use std::io;
 use std::iter::FusedIterator;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use soa_derive::Soa;
 
@@ -122,11 +123,28 @@ pub trait SoaClone: Soa {
     fn clone_at(storage: &Self::Storage, index: usize) -> Option<Self>;
 }
 
+/// Identity of a live ECS row, independent of its current dense index.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EcsRowHandle(u64);
+
+fn allocate_row_handles(count: usize) -> io::Result<Range<u64>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let exhausted = || io::Error::other("ECS row identity space exhausted");
+    let count = u64::try_from(count).map_err(|_| exhausted())?;
+    let first = NEXT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(count)
+        })
+        .map_err(|_| exhausted())?;
+    Ok(first..first + count)
+}
+
 pub struct Ecs<T: Soa> {
     storage: T::Storage,
     len: usize,
     capacity: usize,
     growable: bool,
+    row_handles: Option<Vec<EcsRowHandle>>,
 }
 
 impl<T: Soa> Ecs<T> {
@@ -160,7 +178,49 @@ impl<T: Soa> Ecs<T> {
             len: 0,
             capacity,
             growable,
+            row_handles: None,
         })
+    }
+
+    /// Enables row identity tracking, including for rows already in this ECS.
+    pub fn enable_row_handles(&mut self) -> io::Result<()> {
+        if self.row_handles.is_none() {
+            let mut handles = Vec::new();
+            handles.try_reserve(self.len).map_err(io::Error::other)?;
+            handles.extend(allocate_row_handles(self.len)?.map(EcsRowHandle));
+            self.row_handles = Some(handles);
+        }
+        Ok(())
+    }
+
+    /// Returns a handle if the row exists and identity tracking is enabled.
+    pub fn row_handle(&self, index: usize) -> Option<EcsRowHandle> {
+        self.row_handles.as_ref()?.get(index).copied()
+    }
+
+    /// Resolves a live handle in O(n). Removal, including transfer by `append`, invalidates it.
+    pub fn row_index(&self, handle: EcsRowHandle) -> Option<usize> {
+        self.row_handles
+            .as_ref()?
+            .iter()
+            .position(|&row| row == handle)
+    }
+
+    fn reserve_row_handles(&mut self, count: usize) -> io::Result<Range<u64>> {
+        let Some(handles) = &mut self.row_handles else {
+            return Ok(0..0);
+        };
+        handles.try_reserve(count).map_err(io::Error::other)?;
+        allocate_row_handles(count)
+    }
+
+    pub(crate) fn take_row_handles(&mut self) -> Option<Vec<EcsRowHandle>> {
+        self.row_handles.take()
+    }
+
+    pub(crate) fn restore_row_handles(&mut self, handles: Vec<EcsRowHandle>) {
+        debug_assert_eq!(handles.len(), self.len);
+        self.row_handles = Some(handles);
     }
 
     fn ensure_capacity(&mut self, required: usize) -> io::Result<()> {
@@ -189,9 +249,26 @@ impl<T: Soa> Ecs<T> {
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "Ecs length overflow"))?;
         self.ensure_capacity(required)?;
+        let handles = self.reserve_row_handles(1)?;
         T::push_to(&mut self.storage, value)?;
+        if let Some(rows) = &mut self.row_handles {
+            rows.extend(handles.map(EcsRowHandle));
+        }
         self.len += 1;
         Ok(())
+    }
+
+    /// Appends an addressable row and returns its stable identity.
+    pub fn spawn(&mut self, value: T) -> io::Result<EcsRowHandle> {
+        self.enable_row_handles()?;
+        let row = self.len;
+        self.push(value)?;
+        Ok(self.row_handle(row).expect("identity tracking enabled"))
+    }
+
+    /// Removes an entity only if this handle still identifies a live row here.
+    pub fn despawn(&mut self, handle: EcsRowHandle) -> Option<T> {
+        self.remove(self.row_index(handle)?)
     }
 
     /// Appends rows until the iterator ends or storage allocation fails.
@@ -214,6 +291,7 @@ impl<T: Soa> Ecs<T> {
             .checked_add(other.len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "Ecs length overflow"))?;
         self.ensure_capacity(required)?;
+        let handles = self.reserve_row_handles(other.len)?;
         T::append_storage(
             &mut self.storage,
             &mut other.storage,
@@ -222,6 +300,12 @@ impl<T: Soa> Ecs<T> {
         )?;
         self.len = required;
         other.len = 0;
+        if let Some(rows) = &mut self.row_handles {
+            rows.extend(handles.map(EcsRowHandle));
+        }
+        if let Some(rows) = &mut other.row_handles {
+            rows.clear();
+        }
         Ok(())
     }
 
@@ -238,12 +322,17 @@ impl<T: Soa> Ecs<T> {
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "Ecs length overflow"))?;
         self.ensure_capacity(required)?;
+        let handle = self.reserve_row_handles(1)?.next().map(EcsRowHandle);
         T::insert(&mut self.storage, index, value)?;
+        if let Some(handle) = handle {
+            self.row_handles.as_mut().unwrap().insert(index, handle);
+        }
         self.len += 1;
         Ok(())
     }
 
-    /// Replaces row `index`, returning the old row or the input if replacement fails.
+    /// Replaces the values in row `index` without changing its identity.
+    /// Returns the old row or the input if replacement fails.
     pub fn try_replace(&mut self, index: usize, value: T) -> Result<T, T> {
         if index >= self.len {
             return Err(value);
@@ -258,6 +347,9 @@ impl<T: Soa> Ecs<T> {
         }
         let removed = T::remove(&mut self.storage, index)?;
         self.len -= 1;
+        if let Some(rows) = &mut self.row_handles {
+            rows.remove(index);
+        }
         Some(removed)
     }
 
@@ -268,6 +360,9 @@ impl<T: Soa> Ecs<T> {
         }
         let removed = T::swap_remove(&mut self.storage, index)?;
         self.len -= 1;
+        if let Some(rows) = &mut self.row_handles {
+            rows.swap_remove(index);
+        }
         Some(removed)
     }
 
@@ -278,6 +373,9 @@ impl<T: Soa> Ecs<T> {
         }
         let value = T::pop(&mut self.storage)?;
         self.len -= 1;
+        if let Some(rows) = &mut self.row_handles {
+            rows.pop();
+        }
         Some(value)
     }
 
@@ -288,6 +386,9 @@ impl<T: Soa> Ecs<T> {
         }
         let value = T::pop_front(&mut self.storage)?;
         self.len -= 1;
+        if let Some(rows) = &mut self.row_handles {
+            rows.remove(0);
+        }
         Some(value)
     }
 
@@ -297,6 +398,9 @@ impl<T: Soa> Ecs<T> {
             return false;
         }
         self.len = len;
+        if let Some(rows) = &mut self.row_handles {
+            rows.truncate(len);
+        }
         true
     }
 
@@ -304,6 +408,9 @@ impl<T: Soa> Ecs<T> {
     pub fn clear(&mut self) {
         T::clear(&mut self.storage);
         self.len = 0;
+        if let Some(rows) = &mut self.row_handles {
+            rows.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -480,12 +587,19 @@ where
     T::Storage: Clone,
 {
     fn clone(&self) -> Self {
-        Self {
+        let mut cloned = Self {
             storage: self.storage.clone(),
             len: self.len,
             capacity: self.capacity,
             growable: self.growable,
+            row_handles: None,
+        };
+        if self.row_handles.is_some() {
+            cloned
+                .enable_row_handles()
+                .expect("cloning ECS row identities");
         }
+        cloned
     }
 }
 

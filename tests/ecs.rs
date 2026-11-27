@@ -11,7 +11,7 @@
 //!
 //! Authors: Vincent Noll
 
-use vagus::ecs::{ECS, Soa, SoaClone};
+use vagus::ecs::{Ecs as ECS, Soa, SoaClone};
 
 #[derive(Soa, PartialEq, Eq)]
 struct Position {

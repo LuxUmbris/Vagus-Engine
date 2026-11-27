@@ -65,6 +65,7 @@ pub(crate) struct VulkanRenderer {
     shared_device: Option<Arc<SharedDevice>>,
     swapchain_loader: Option<ash::khr::swapchain::Device>,
     swapchain: ash::vk::SwapchainKHR,
+    offscreen_memory: ash::vk::DeviceMemory,
     physical_device: ash::vk::PhysicalDevice,
     queue_family: u32,
     ray_tracing_supported: bool,
@@ -107,6 +108,7 @@ pub(crate) struct VulkanRenderer {
     white_texture: Option<crate::GpuTexture>,
     in_flight_textures: Vec<crate::GpuTexture>,
     readback_supported: bool,
+    prefer_immediate: bool,
     extent: ash::vk::Extent2D,
     format: ash::vk::Format,
     swapchain_images: Vec<ash::vk::Image>,
@@ -220,6 +222,7 @@ pub struct GpuTextureQuad {
     texture: crate::GpuTexture,
     position: [f32; 2],
     size: [f32; 2],
+    screen_quad: Option<([[f32; 2]; 4], [u8; 4])>,
     camera_triangle: Option<CameraTextureTriangle>,
     instanced_mesh: Option<CameraTextureMesh>,
     opaque: bool,
@@ -300,6 +303,27 @@ impl GpuTextureQuad {
             texture,
             position,
             size,
+            screen_quad: None,
+            camera_triangle: None,
+            instanced_mesh: None,
+            opaque: false,
+        })
+    }
+
+    /// Queues screen-space corners in texture UV order: TL, TR, BR, BL.
+    pub fn new_screen_quad(
+        texture: crate::GpuTexture,
+        points: [[f32; 2]; 4],
+        color: [u8; 4],
+    ) -> Result<Self, String> {
+        if !points.into_iter().flatten().all(f32::is_finite) {
+            return Err("GPU texture quad corners must be finite".into());
+        }
+        Ok(Self {
+            texture,
+            position: [0.; 2],
+            size: [0.; 2],
+            screen_quad: Some((points, color)),
             camera_triangle: None,
             instanced_mesh: None,
             opaque: false,
@@ -342,6 +366,7 @@ impl GpuTextureQuad {
             texture,
             position: [0.0; 2],
             size: [1.0; 2],
+            screen_quad: None,
             camera_triangle: Some(CameraTextureTriangle {
                 points,
                 uvs,
@@ -390,6 +415,7 @@ impl GpuTextureQuad {
             texture,
             position: [0.0; 2],
             size: [1.0; 2],
+            screen_quad: None,
             camera_triangle: None,
             instanced_mesh: Some(CameraTextureMesh {
                 vertices,
@@ -398,6 +424,11 @@ impl GpuTextureQuad {
             }),
             opaque,
         })
+    }
+
+    /// Whether this draw writes depth as opaque geometry.
+    pub fn is_opaque(&self) -> bool {
+        self.opaque
     }
 
     /// Camera-space depth for painter ordering; screen-space quads return `None`.
@@ -511,6 +542,17 @@ fn select_present_mode(modes: &[ash::vk::PresentModeKHR]) -> ash::vk::PresentMod
         ash::vk::PresentModeKHR::MAILBOX
     } else {
         ash::vk::PresentModeKHR::FIFO
+    }
+}
+
+fn select_present_mode_with_immediate(
+    modes: &[ash::vk::PresentModeKHR],
+    prefer_immediate: bool,
+) -> ash::vk::PresentModeKHR {
+    if prefer_immediate && modes.contains(&ash::vk::PresentModeKHR::IMMEDIATE) {
+        ash::vk::PresentModeKHR::IMMEDIATE
+    } else {
+        select_present_mode(modes)
     }
 }
 
@@ -834,31 +876,26 @@ fn append_texture_quad_vertices(
     let [quad_width, quad_height] = quad.size;
     let right = x + quad_width;
     let bottom = y + quad_height;
-    let points = [
-        ([x, y], [0.0, 0.0]),
-        ([right, y], [1.0, 0.0]),
-        ([right, bottom], [1.0, 1.0]),
-        ([x, bottom], [0.0, 1.0]),
-    ];
-    let vertex = |(point, uv): ([f32; 2], [f32; 2])| GpuVertex {
+    let (points, color) = quad.screen_quad.unwrap_or((
+        [[x, y], [right, y], [right, bottom], [x, bottom]],
+        [u8::MAX; 4],
+    ));
+    let uvs = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+    let vertex = |index: usize| {
+        let point = points[index];
+        GpuVertex {
         position: [
             point[0] / width as f32 * 2.0 - 1.0,
             point[1] / height as f32 * 2.0 - 1.0,
             0.5,
         ],
-        color: [u8::MAX; 4],
-        uv,
-        normal: [0; 4],
-        lighting: [0, 0, 0, i8::MAX],
+            color,
+            uv: uvs[index],
+            normal: [0; 4],
+            lighting: [0, 0, 0, i8::MAX],
+        }
     };
-    vertices.extend([
-        vertex(points[0]),
-        vertex(points[1]),
-        vertex(points[2]),
-        vertex(points[0]),
-        vertex(points[2]),
-        vertex(points[3]),
-    ]);
+    vertices.extend([0, 1, 2, 0, 2, 3].map(vertex));
     Ok(())
 }
 
@@ -1048,6 +1085,24 @@ fn supports_ray_tracing(
 
 impl VulkanRenderer {
     pub fn new(window: NativeWindow, width: u32, height: u32) -> Result<Self, String> {
+        Self::new_with_immediate_present(window, width, height, false)
+    }
+
+    pub fn new_with_immediate_present(
+        window: NativeWindow,
+        width: u32,
+        height: u32,
+        prefer_immediate: bool,
+    ) -> Result<Self, String> {
+        Self::new_target(Some(window), width, height, prefer_immediate)
+    }
+
+    fn new_target(
+        window: Option<NativeWindow>,
+        width: u32,
+        height: u32,
+        prefer_immediate: bool,
+    ) -> Result<Self, String> {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|error| format!("loading the Vulkan loader failed: {error}"))?;
         let mut renderer = Self {
@@ -1059,6 +1114,7 @@ impl VulkanRenderer {
             shared_device: None,
             swapchain_loader: None,
             swapchain: ash::vk::SwapchainKHR::null(),
+            offscreen_memory: ash::vk::DeviceMemory::null(),
             physical_device: ash::vk::PhysicalDevice::null(),
             queue_family: 0,
             ray_tracing_supported: false,
@@ -1101,6 +1157,7 @@ impl VulkanRenderer {
             white_texture: None,
             in_flight_textures: Vec::new(),
             readback_supported: false,
+            prefer_immediate,
             extent: ash::vk::Extent2D::default(),
             format: ash::vk::Format::UNDEFINED,
             swapchain_images: Vec::new(),
@@ -1121,7 +1178,7 @@ impl VulkanRenderer {
         Ok(renderer)
     }
 
-    fn initialize(&mut self, window: NativeWindow, width: u32, height: u32) -> Result<(), String> {
+    fn initialize(&mut self, window: Option<NativeWindow>, width: u32, height: u32) -> Result<(), String> {
         use ash::vk;
         let app_name = std::ffi::CString::new("Vagus Engine").unwrap();
         let loader_api_version = unsafe {
@@ -1138,16 +1195,19 @@ impl VulkanRenderer {
             .application_name(&app_name)
             .engine_name(&app_name)
             .api_version(self.api_version);
-        let mut extensions = vec![ash::khr::surface::NAME.as_ptr()];
-        #[cfg(target_os = "linux")]
-        match &window {
-            NativeWindow::Xlib { .. } => extensions.push(ash::khr::xlib_surface::NAME.as_ptr()),
-            NativeWindow::Wayland { .. } => {
-                extensions.push(ash::khr::wayland_surface::NAME.as_ptr())
-            }
+        let mut extensions = Vec::new();
+        if let Some(window) = &window {
+            extensions.push(ash::khr::surface::NAME.as_ptr());
+            let platform = match window {
+                #[cfg(target_os = "linux")]
+                NativeWindow::Xlib { .. } => ash::khr::xlib_surface::NAME,
+                #[cfg(target_os = "linux")]
+                NativeWindow::Wayland { .. } => ash::khr::wayland_surface::NAME,
+                #[cfg(target_os = "windows")]
+                NativeWindow::Win32 { .. } => ash::khr::win32_surface::NAME,
+            };
+            extensions.push(platform.as_ptr());
         }
-        #[cfg(target_os = "windows")]
-        extensions.push(ash::khr::win32_surface::NAME.as_ptr());
         let create_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
             .enabled_extension_names(&extensions);
@@ -1162,10 +1222,10 @@ impl VulkanRenderer {
         );
         let instance = instance_ref(&self.shared_device, &self.instance);
         let entry = self._entry.as_ref().unwrap();
-        self.surface_loader = Some(ash::khr::surface::Instance::new(entry, instance));
-        #[cfg(target_os = "linux")]
-        {
+        if let Some(window) = window {
+            self.surface_loader = Some(ash::khr::surface::Instance::new(entry, instance));
             self.surface = match window {
+                #[cfg(target_os = "linux")]
                 NativeWindow::Xlib { display, window } => {
                     let loader = ash::khr::xlib_surface::Instance::new(entry, instance);
                     let info = vk::XlibSurfaceCreateInfoKHR::default()
@@ -1175,6 +1235,7 @@ impl VulkanRenderer {
                         format!("creating the Vulkan Xlib surface failed: {error:?}")
                     })?
                 }
+                #[cfg(target_os = "linux")]
                 NativeWindow::Wayland { display, surface } => {
                     let loader = ash::khr::wayland_surface::Instance::new(entry, instance);
                     let info = vk::WaylandSurfaceCreateInfoKHR::default()
@@ -1184,20 +1245,17 @@ impl VulkanRenderer {
                         format!("creating the Vulkan Wayland surface failed: {error:?}")
                     })?
                 }
+                #[cfg(target_os = "windows")]
+                NativeWindow::Win32 { instance: hinstance, window: hwnd } => {
+                    let loader = ash::khr::win32_surface::Instance::new(entry, instance);
+                    let info = vk::Win32SurfaceCreateInfoKHR::default()
+                        .hinstance(hinstance as isize)
+                        .hwnd(hwnd as isize);
+                    unsafe { loader.create_win32_surface(&info, None) }.map_err(|error| {
+                        format!("creating the Vulkan Win32 surface failed: {error:?}")
+                    })?
+                }
             };
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let NativeWindow::Win32 {
-                instance: hinstance,
-                window: hwnd,
-            } = window;
-            let loader = ash::khr::win32_surface::Instance::new(entry, instance);
-            let info = vk::Win32SurfaceCreateInfoKHR::default()
-                .hinstance(hinstance as isize)
-                .hwnd(hwnd as isize);
-            self.surface = unsafe { loader.create_win32_surface(&info, None) }
-                .map_err(|error| format!("creating the Vulkan Win32 surface failed: {error:?}"))?;
         }
         self.select_device()?;
         self.depth_format = [
@@ -1216,7 +1274,7 @@ impl VulkanRenderer {
                 .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
         })
         .ok_or_else(|| "Vulkan device has no supported depth attachment format".to_owned())?;
-        self.create_swapchain(width, height)?;
+        self.create_frame_target(width, height)?;
         self.create_graphics_pipeline()?;
         self.create_commands()?;
         self.shared_device = Some(Arc::new(SharedDevice {
@@ -1239,7 +1297,7 @@ impl VulkanRenderer {
     fn select_device(&mut self) -> Result<(), String> {
         use ash::vk;
         let instance = instance_ref(&self.shared_device, &self.instance);
-        let surface_loader = self.surface_loader.as_ref().unwrap();
+        let surface_loader = self.surface_loader.as_ref();
         let mut selected = None;
         for physical in unsafe { instance.enumerate_physical_devices() }
             .map_err(|error| format!("enumerating Vulkan devices failed: {error:?}"))?
@@ -1248,7 +1306,7 @@ impl VulkanRenderer {
                 .map_err(|error| {
                     format!("enumerating Vulkan device extensions failed: {error:?}")
                 })?;
-            if !extensions.iter().any(|extension| unsafe {
+            if surface_loader.is_some() && !extensions.iter().any(|extension| unsafe {
                 std::ffi::CStr::from_ptr(extension.extension_name.as_ptr())
                     == ash::khr::swapchain::NAME
             }) {
@@ -1264,14 +1322,9 @@ impl VulkanRenderer {
                     .iter()
                     .enumerate()
             {
-                let supports_present = unsafe {
-                    surface_loader.get_physical_device_surface_support(
-                        physical,
-                        index as u32,
-                        self.surface,
-                    )
-                }
-                .unwrap_or(false);
+                let supports_present = surface_loader.is_none_or(|loader| unsafe {
+                    loader.get_physical_device_surface_support(physical, index as u32, self.surface)
+                }.unwrap_or(false));
                 if family.queue_flags.contains(vk::QueueFlags::GRAPHICS) && supports_present {
                     if selected.map_or(true, |(_, _, _, selected_rank)| rank > selected_rank) {
                         selected = Some((physical, index as u32, ray_tracing_supported, rank));
@@ -1280,7 +1333,11 @@ impl VulkanRenderer {
             }
         }
         let Some((physical_device, queue_family, ray_tracing_supported, _)) = selected else {
-            return Err("no Vulkan graphics device supports presentation to this window".into());
+            return Err(if surface_loader.is_some() {
+                "no Vulkan graphics device supports presentation to this window"
+            } else {
+                "no Vulkan graphics device supports offscreen rendering"
+            }.into());
         };
         self.physical_device = physical_device;
         self.queue_family = queue_family;
@@ -1289,13 +1346,16 @@ impl VulkanRenderer {
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(self.queue_family)
             .queue_priorities(&priorities)];
+        let mut device_extensions = Vec::new();
+        if surface_loader.is_some() {
+            device_extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
         let device = if self.ray_tracing_supported {
-            let device_extensions = [
-                ash::khr::swapchain::NAME.as_ptr(),
+            device_extensions.extend([
                 ash::khr::deferred_host_operations::NAME.as_ptr(),
                 ash::khr::acceleration_structure::NAME.as_ptr(),
                 ash::khr::ray_tracing_pipeline::NAME.as_ptr(),
-            ];
+            ]);
             let mut ray_tracing = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
                 .ray_tracing_pipeline(true);
             let mut acceleration = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
@@ -1310,7 +1370,6 @@ impl VulkanRenderer {
                 .push_next(&mut buffer_address);
             unsafe { instance.create_device(self.physical_device, &device_info, None) }
         } else {
-            let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_info)
                 .enabled_extension_names(&device_extensions);
@@ -1321,10 +1380,72 @@ impl VulkanRenderer {
         self.queue = unsafe {
             device_ref(&self.shared_device, &self.device).get_device_queue(self.queue_family, 0)
         };
-        self.swapchain_loader = Some(ash::khr::swapchain::Device::new(
-            instance,
-            device_ref(&self.shared_device, &self.device),
-        ));
+        if surface_loader.is_some() {
+            self.swapchain_loader = Some(ash::khr::swapchain::Device::new(
+                instance,
+                device_ref(&self.shared_device, &self.device),
+            ));
+        }
+        Ok(())
+    }
+
+    fn create_frame_target(&mut self, width: u32, height: u32) -> Result<(), String> {
+        use ash::vk;
+        if self.swapchain_loader.is_some() {
+            return self.create_swapchain(width, height);
+        }
+        let instance = instance_ref(&self.shared_device, &self.instance);
+        let limits = unsafe { instance.get_physical_device_properties(self.physical_device) }.limits;
+        if width == 0 || height == 0 || width > limits.max_framebuffer_width
+            || height > limits.max_framebuffer_height
+            || width.max(height) > limits.max_image_dimension2_d
+        {
+            return Err("invalid Vulkan offscreen framebuffer dimensions".into());
+        }
+        self.destroy_swapchain_framebuffers();
+        let device = device_ref(&self.shared_device, &self.device);
+        unsafe {
+            for image in self.swapchain_images.drain(..) {
+                device.destroy_image(image, None);
+            }
+            device.free_memory(std::mem::take(&mut self.offscreen_memory), None);
+        }
+        self.format = vk::Format::R8G8B8A8_UNORM;
+        self.readback_supported = true;
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(self.format)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST);
+        let image = unsafe { device.create_image(&info, None) }
+            .map_err(|error| format!("creating Vulkan offscreen image failed: {error:?}"))?;
+        self.swapchain_images.push(image);
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let properties = unsafe {
+            instance_ref(&self.shared_device, &self.instance)
+                .get_physical_device_memory_properties(self.physical_device)
+        };
+        let memory_type = (0..properties.memory_type_count)
+            .filter(|&index| requirements.memory_type_bits & (1 << index) != 0)
+            .max_by_key(|&index| properties.memory_types[index as usize]
+                .property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            .ok_or_else(|| "Vulkan device has no compatible offscreen image memory".to_owned())?;
+        let allocation = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        self.offscreen_memory = unsafe { device.allocate_memory(&allocation, None) }
+            .map_err(|error| format!("allocating Vulkan offscreen image memory failed: {error:?}"))?;
+        unsafe { device.bind_image_memory(image, self.offscreen_memory, 0) }
+            .map_err(|error| format!("binding Vulkan offscreen image failed: {error:?}"))?;
+        self.extent = vk::Extent2D { width, height };
+        if self.render_pass != vk::RenderPass::null() {
+            self.create_swapchain_framebuffers()?;
+        }
         Ok(())
     }
 
@@ -1358,7 +1479,8 @@ impl VulkanRenderer {
                 .get_physical_device_surface_present_modes(self.physical_device, self.surface)
         }
         .map_err(|error| format!("querying Vulkan surface present modes failed: {error:?}"))?;
-        let present_mode = select_present_mode(&present_modes);
+        let present_mode =
+            select_present_mode_with_immediate(&present_modes, self.prefer_immediate);
         self.format = formats
             .iter()
             .find(|item| {
@@ -1490,9 +1612,11 @@ impl VulkanRenderer {
             .command_buffer_count(1);
         self.command_buffer = unsafe { device.allocate_command_buffers(&alloc_info) }
             .map_err(|error| format!("allocating Vulkan command buffer failed: {error:?}"))?[0];
-        self.image_available =
-            unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
-                .map_err(|error| format!("creating Vulkan acquire semaphore failed: {error:?}"))?;
+        if self.swapchain_loader.is_some() {
+            self.image_available =
+                unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                    .map_err(|error| format!("creating Vulkan acquire semaphore failed: {error:?}"))?;
+        }
         self.fence = unsafe {
             device.create_fence(
                 &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
@@ -2548,7 +2672,7 @@ impl VulkanRenderer {
                 Ok(None)
             };
         }
-        if width != self.extent.width || height != self.extent.height {
+        if width != self.extent.width || height != self.extent.height || self.framebuffers.is_empty() {
             {
                 let _queue_guard = self
                     .shared_device
@@ -2578,7 +2702,7 @@ impl VulkanRenderer {
                 self.staging_size = 0;
                 self.staging_memory_coherent = false;
             }
-            self.create_swapchain(width, height)?;
+            self.create_frame_target(width, height)?;
         }
         let expected = self.extent.width as usize * self.extent.height as usize;
         if readback && !self.readback_supported {
@@ -2653,7 +2777,7 @@ impl VulkanRenderer {
                 && range.len() >= 2
                 && quad_batch
                     .iter()
-                    .all(|quad| quad.camera_triangle.is_none() && quad.instanced_mesh.is_none());
+                    .all(|quad| quad.camera_triangle.is_none() && quad.instanced_mesh.is_none() && quad.screen_quad.is_none());
             if instance_2d_batch {
                 let vertex_start = self.triangle_vertex_scratch.len();
                 append_unit_texture_quad_vertices(&mut self.triangle_vertex_scratch)?;
@@ -2728,15 +2852,12 @@ impl VulkanRenderer {
             self.ensure_triangle_vertex_buffer(self.triangle_vertex_scratch.len())?;
         }
         self.ensure_instance_vertex_buffer(self.instance_data_scratch.len())?;
-        let (image_index, _) = unsafe {
-            self.swapchain_loader.as_ref().unwrap().acquire_next_image(
-                self.swapchain,
-                u64::MAX,
-                self.image_available,
-                vk::Fence::null(),
-            )
-        }
-        .map_err(|error| format!("acquiring Vulkan swapchain image failed: {error:?}"))?;
+        let image_index = if let Some(loader) = &self.swapchain_loader {
+            unsafe { loader.acquire_next_image(self.swapchain, u64::MAX, self.image_available, vk::Fence::null()) }
+                .map_err(|error| format!("acquiring Vulkan swapchain image failed: {error:?}"))?.0
+        } else {
+            0
+        };
         let device = device_ref(&self.shared_device, &self.device);
         if !self.triangle_vertex_scratch.is_empty() {
             let byte_len = self
@@ -3192,6 +3313,7 @@ impl VulkanRenderer {
                 );
             }
         }
+        if self.swapchain_loader.is_some() {
         let to_present = vk::ImageMemoryBarrier::default()
             .src_access_mask(if readback {
                 vk::AccessFlags::TRANSFER_READ
@@ -3224,21 +3346,23 @@ impl VulkanRenderer {
                 &[to_present],
             );
         }
+        }
         unsafe { device.end_command_buffer(self.command_buffer) }
             .map_err(|error| format!("ending Vulkan command buffer failed: {error:?}"))?;
         let waits = [self.image_available];
         let wait_stages = [swapchain_acquire_wait_stage()];
         let commands = [self.command_buffer];
-        let render_finished = *self
-            .render_finished
-            .get(image_index as usize)
-            .ok_or_else(|| "Vulkan swapchain image has no present semaphore".to_owned())?;
-        let signals = [render_finished];
-        let submit = [vk::SubmitInfo::default()
-            .wait_semaphores(&waits)
-            .wait_dst_stage_mask(&wait_stages)
-            .command_buffers(&commands)
-            .signal_semaphores(&signals)];
+        let signals = if self.swapchain_loader.is_some() {
+            self.render_finished.get(image_index as usize..=image_index as usize)
+                .ok_or_else(|| "Vulkan swapchain image has no present semaphore".to_owned())?
+        } else {
+            &[]
+        };
+        let mut submit = vk::SubmitInfo::default().command_buffers(&commands);
+        if self.swapchain_loader.is_some() {
+            submit = submit.wait_semaphores(&waits).wait_dst_stage_mask(&wait_stages)
+                .signal_semaphores(signals);
+        }
         self.in_flight_textures
             .try_reserve_exact(texture_quads.len())
             .map_err(|error| format!("retaining Vulkan frame textures failed: {error}"))?;
@@ -3248,23 +3372,18 @@ impl VulkanRenderer {
             .shared_device
             .as_ref()
             .map(|shared| shared.lock_queue());
-        unsafe { device.queue_submit(self.queue, &submit, self.fence) }
+        unsafe { device.queue_submit(self.queue, &[submit], self.fence) }
             .map_err(|error| format!("submitting Vulkan frame failed: {error:?}"))?;
         self.in_flight_textures
             .extend(texture_quads.iter().map(|quad| quad.texture.clone()));
-        let swapchains = [self.swapchain];
-        let image_indices = [image_index];
-        let present = vk::PresentInfoKHR::default()
-            .wait_semaphores(&signals)
-            .swapchains(&swapchains)
-            .image_indices(&image_indices);
-        unsafe {
-            self.swapchain_loader
-                .as_ref()
-                .unwrap()
-                .queue_present(self.queue, &present)
+        if let Some(loader) = &self.swapchain_loader {
+            let swapchains = [self.swapchain];
+            let image_indices = [image_index];
+            let present = vk::PresentInfoKHR::default().wait_semaphores(signals)
+                .swapchains(&swapchains).image_indices(&image_indices);
+            unsafe { loader.queue_present(self.queue, &present) }
+                .map_err(|error| format!("presenting Vulkan frame failed: {error:?}"))?;
         }
-        .map_err(|error| format!("presenting Vulkan frame failed: {error:?}"))?;
         drop(queue_guard);
         if !readback {
             return Ok(None);
@@ -3309,6 +3428,14 @@ impl VulkanRenderer {
 pub struct Renderer(VulkanRenderer);
 
 impl Renderer {
+    /// Creates a headless raster target using the same pipelines as window rendering.
+    pub fn new_offscreen(width: u32, height: u32) -> Result<Self, String> {
+        VulkanRenderer::new_target(None, width, height, false).map(Self)
+    }
+
+    pub fn white_texture(&self) -> crate::GpuTexture {
+        self.0.white_texture.as_ref().expect("initialized renderer has a white texture").clone()
+    }
     /// Returns the number of instanced Vulkan draws recorded in the latest presented frame.
     pub fn last_frame_instanced_draw_count(&self) -> usize {
         self.0.last_frame_instanced_draw_count
@@ -3319,6 +3446,20 @@ impl Renderer {
             native_window(window),
             width,
             height,
+        )?))
+    }
+
+    pub fn new_with_immediate_present(
+        window: &crate::WindowHandle,
+        width: u32,
+        height: u32,
+        prefer_immediate: bool,
+    ) -> Result<Self, String> {
+        Ok(Self(VulkanRenderer::new_with_immediate_present(
+            native_window(window),
+            width,
+            height,
+            prefer_immediate,
         )?))
     }
 
@@ -3481,6 +3622,31 @@ impl Renderer {
         ))
     }
 
+    /// Restores both built-in graphics stages.
+    pub fn reset_graphics_shaders(&mut self) -> Result<(), String> {
+        let renderer = &mut self.0;
+        if renderer.custom_vertex_shader.is_none() && renderer.custom_fragment_shader.is_none() {
+            return Ok(());
+        }
+        {
+            let shared = renderer.shared_device.as_ref().expect("initialized renderer");
+            let _guard = shared.lock_queue();
+            unsafe { shared.device.device_wait_idle() }
+                .map_err(|error| format!("waiting before restoring Vulkan shaders failed: {error:?}"))?;
+        }
+        let vertex = renderer.custom_vertex_shader.take();
+        let fragment = renderer.custom_fragment_shader.take();
+        renderer.destroy_graphics_pipeline();
+        if let Err(error) = renderer.create_graphics_pipeline() {
+            renderer.custom_vertex_shader = vertex;
+            renderer.custom_fragment_shader = fragment;
+            renderer.destroy_graphics_pipeline();
+            renderer.create_graphics_pipeline()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Rebuilds both graphics pipelines from fragment-stage SPIR-V and its entry point.
     pub fn set_fragment_shader(&mut self, words: &[u32], entry_point: &str) -> Result<(), String> {
         self.0.set_fragment_shader(words, entry_point)
@@ -3550,6 +3716,12 @@ impl Drop for VulkanRenderer {
                 }
                 for view in self.swapchain_image_views.drain(..) {
                     device.destroy_image_view(view, None);
+                }
+                if self.swapchain_loader.is_none() {
+                    for image in self.swapchain_images.drain(..) {
+                        device.destroy_image(image, None);
+                    }
+                    device.free_memory(self.offscreen_memory, None);
                 }
                 if self.depth_view != ash::vk::ImageView::null() {
                     device.destroy_image_view(self.depth_view, None);
@@ -3640,7 +3812,8 @@ mod tests {
         append_camera_triangle_vertices, append_instanced_mesh_vertices, append_triangle_vertices,
         device_selection_rank, encode_rgb_pixels, group_instance_indices,
         next_texture_descriptor_capacity, prepare_triangle_vertices,
-        select_host_visible_memory_type, select_present_mode, swapchain_acquire_wait_stage,
+        select_host_visible_memory_type, select_present_mode,
+        select_present_mode_with_immediate, swapchain_acquire_wait_stage,
         texture_descriptor_needs_update, texture_draw_ranges, CameraTextureTriangle,
         GpuCameraProjection, GpuMeshVertex, GpuTriangle, GpuVertex,
     };
@@ -3787,6 +3960,24 @@ mod tests {
         );
         assert_eq!(
             select_present_mode(&[Mode::IMMEDIATE, Mode::FIFO]),
+            Mode::FIFO
+        );
+    }
+
+    #[test]
+    fn immediate_present_is_opt_in_and_falls_back_when_unavailable() {
+        use ash::vk::PresentModeKHR as Mode;
+
+        assert_eq!(
+            select_present_mode_with_immediate(&[Mode::IMMEDIATE, Mode::FIFO], true),
+            Mode::IMMEDIATE
+        );
+        assert_eq!(
+            select_present_mode_with_immediate(&[Mode::IMMEDIATE, Mode::FIFO], false),
+            Mode::FIFO
+        );
+        assert_eq!(
+            select_present_mode_with_immediate(&[Mode::FIFO], true),
             Mode::FIFO
         );
     }

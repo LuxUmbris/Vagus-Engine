@@ -83,3 +83,23 @@ fn texture_device_uploads_a_validated_rgba8_image_when_vulkan_is_available() {
     assert_eq!(gpu_texture.width(), 2);
     assert_eq!(gpu_texture.height(), 1);
 }
+
+#[test]
+fn texture_upload_selects_nearest_without_changing_the_linear_default() {
+    use vagus::texture::TextureFilter;
+
+    let device = match TextureDevice::new_standalone() {
+        Ok(device) => device,
+        Err(error) => {
+            eprintln!("SKIPPED_NEAREST_UPLOAD: {error}");
+            return;
+        }
+    };
+    let texture = Texture::from_rgba8(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+    let linear = device.upload(&texture).unwrap();
+    let nearest = device.upload_with_filter(&texture, TextureFilter::Nearest).unwrap();
+    assert_eq!(linear.filter(), TextureFilter::Linear);
+    assert_eq!(nearest.filter(), TextureFilter::Nearest);
+    assert_eq!((nearest.width(), nearest.height()), (2, 1));
+    eprintln!("NEAREST_VULKAN_UPLOAD_OK");
+}

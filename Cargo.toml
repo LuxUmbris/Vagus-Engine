@@ -4,15 +4,41 @@ name = "vagus"
 version = "0.1.0"
 
 [workspace]
-members = ["nucleus", "soa_derive", "vagus_essential"]
+members = ["demo", "nucleus", "soa_derive", "vagus_essential"]
 resolver = "3"
 
+[features]
+project-runtime = ["dep:anyhow", "dep:base64", "dep:glam", "dep:gltf", "dep:sha2", "dep:tempfile", "dep:toml", "dep:urlencoding", "image/png"]
+gamepad = ["dep:gilrs"]
+python = ["project-runtime", "dep:pyo3"]
+
 [dependencies]
+anyhow = {version = "1", optional = true}
+base64 = {version = "0.22", optional = true}
+gilrs = {version = "0.11", optional = true}
+glam = {version = "0.30", optional = true}
+gltf = {version = "1.4", default-features = false, features = ["utils", "names"], optional = true}
+image = {version = "0.25", default-features = false, features = ["jpeg"]}
 nucleus = {path = "nucleus"}
+png = "0.18.1"
+pyo3 = {version = "0.27.2", features = ["auto-initialize"], optional = true}
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+sha2 = {version = "0.10", optional = true}
 soa_derive = {path = "soa_derive"}
+tempfile = {version = "3", optional = true}
+toml = {version = "1", optional = true}
+urlencoding = {version = "2", optional = true}
 vagus_essential = {path = "vagus_essential"}
 vstd = "0.0.0-2026-11-08-0256"
+
+[[example]]
+name = "gltf_character"
+required-features = ["project-runtime"]
 
 [profile.release]
 lto = true
 opt-level = 3
+
+[dev-dependencies]
+tempfile = "3"

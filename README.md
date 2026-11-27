@@ -12,8 +12,8 @@ Vagus Engine brings its public engine API together with native backends and low-
 
 | Area | Public API |
 | --- | --- |
-| Windows and input | Window configuration, input events, and event-state helpers |
-| World and simulation | 2D/3D math, hitboxes, physics objects, and ECS storage |
+| Windows and input | Native events, named actions, and saved keyboard, mouse, and gamepad bindings |
+| World and simulation | Stable scene handles, 2D/3D collision layers, trigger events, and ray and shape-overlap queries |
 | Rendering | Renderer, textures, shaders, and ray-tracing interfaces |
 | Audio | Audio output configuration, streaming writes, and draining |
 | World generation | Heightmaps, material composition, seeded value noise, and fBm |
@@ -41,6 +41,13 @@ cargo test -p vagus
 ```
 
 The integration tests are in `tests/` and exercise the public APIs as well as core utilities.
+
+## Try the engine features
+
+- Physics Playground: `cargo run -p demo`. Add `--features gamepad` for controller polling (requires libudev development files on Linux).
+- Save the playground's default bindings with `cargo run -p demo -- --write-bindings bindings.json`. Edit the file and use `cargo run -p demo -- --bindings bindings.json` to load it.
+- Run the [glTF character example](examples/gltf_character/README.md) with `cargo run --features project-runtime --example gltf_character`.
+- In a Rust scene, prefer `spawn`/`despawn` and handle-based component access for persistent object references. `raycast` and `overlap_shape` return those same handles.
 
 ## Project status
 

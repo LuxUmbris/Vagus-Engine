@@ -20,6 +20,23 @@ fn default_config_and_dimension_validation_are_consistent() {
     assert!(!cfg.focused && !cfg.minimized && !cfg.maximized && !cfg.should_close);
 
     assert!(Window::create_window("invalid-size", 0, 240).is_err());
+    assert!(Window::create_window_with_app_id("invalid-app-id", 320, 240, "").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn custom_application_id_reaches_native_window_creation() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
+        eprintln!("skipping native application identity test: no display is available");
+        return;
+    }
+    let _window = Window::create_window_with_app_id(
+        "custom-application-id",
+        320,
+        240,
+        "org.example.vagus-test",
+    )
+    .expect("native window creation should accept a custom application identity");
 }
 
 #[cfg(target_os = "linux")]
@@ -75,6 +92,7 @@ fn apply_cfg_reaches_available_linux_backends() {
         ..fixed
     };
     assert!(window.apply_cfg(conflicting_state).is_err());
+    assert!(window.wait_until_configured(conflicting_state).is_err());
     assert_eq!(window.cfg, fixed);
     window.minimize().unwrap();
     assert!(window.cfg.minimized);

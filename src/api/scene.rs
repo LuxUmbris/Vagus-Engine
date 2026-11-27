@@ -23,6 +23,12 @@ use crate::{
 };
 use vagus_essential::collections::StableVec;
 
+mod pointer_grab;
+pub use pointer_grab::PointerGrabConfig2D;
+#[cfg(feature = "project-runtime")]
+pub mod project;
+pub mod vesf;
+
 pub trait GameObject<V>
 where
     V: MathVec,
@@ -175,11 +181,16 @@ pub mod default {
     };
 
     use crate::{
-        ecs::{Ecs, Soa},
+        ecs::{Ecs, EcsRowHandle, Soa},
         heightmap::HeightMap,
         material::Material,
         math::{MathVec, Vec2, Vec3},
-        physics::{PhysicsBody, PhysicsObject2D, PhysicsObject3D, PhysicsStepper},
+        physics::{
+            CollisionFilter, PhysicsBody, PhysicsObject2D, PhysicsObject3D, PhysicsStepper,
+            QueryFilter, RayHit, TriggerEvent,
+            hitbox::{Hitbox, Hitbox2D, Hitbox3D},
+            translate_2d,
+        },
         rtx::Triangle,
         scene::{GameObject as GameObjectTrait, Scene},
         shader::Shader,
@@ -242,8 +253,18 @@ pub mod default {
     }
 
     impl PhysicsBody for GameObject2D {
+        fn collision_filter(&self) -> CollisionFilter {
+            self.physics_object.collision
+        }
+        fn overlaps_body(&self, other: &Self) -> bool {
+            self.physics_object.overlaps_body(&other.physics_object)
+        }
         fn integrate_body(&mut self, delta_time: f32) {
             self.physics_object.integrate_body(delta_time);
+        }
+
+        fn recommended_substeps(&self, delta_time: f32) -> usize {
+            self.physics_object.recommended_substeps(delta_time)
         }
 
         fn resolve_body_collision(&mut self, other: &mut Self, friction: f32) -> bool {
@@ -750,6 +771,15 @@ pub mod default {
     }
 
     impl PhysicsBody for GameObject3D {
+        fn collision_filter(&self) -> CollisionFilter {
+            self.physics_object.collision
+        }
+        fn overlaps_body(&self, other: &Self) -> bool {
+            self.physics_object.overlaps_body(&other.physics_object)
+        }
+        fn recommended_substeps(&self, delta_time: f32) -> usize {
+            self.physics_object.recommended_substeps(delta_time)
+        }
         fn integrate_body(&mut self, delta_time: f32) {
             self.physics_object.integrate_body(delta_time);
         }
@@ -824,30 +854,116 @@ pub mod default {
         }
     }
 
+    macro_rules! scene_gameplay {
+        ($object:ty, $physics:ty, $hitbox:ty, $vec:ty) => {
+            /// Adds an object and returns its stable scene identity.
+            pub fn spawn(&mut self, object: $object) -> io::Result<EcsRowHandle> {
+                self.objects.spawn(object)
+            }
+
+            pub fn despawn(&mut self, handle: EcsRowHandle) -> Option<$object> {
+                self.objects.despawn(handle)
+            }
+
+            pub fn physics_object_by_handle(&self, handle: EcsRowHandle) -> Option<&$physics> {
+                self.objects
+                    .storage()
+                    .physics_object
+                    .get(self.objects.row_index(handle)?)
+            }
+
+            pub fn physics_object_by_handle_mut(
+                &mut self,
+                handle: EcsRowHandle,
+            ) -> Option<&mut $physics> {
+                let row = self.objects.row_index(handle)?;
+                self.objects.storage_mut().physics_object.get_mut(row)
+            }
+
+            /// Drains sensor enter/exit transitions in simulation order.
+            pub fn take_trigger_events(&mut self) -> Vec<TriggerEvent> {
+                self.physics_stepper.take_trigger_events()
+            }
+
+            fn query_bodies(
+                &self,
+                filter: QueryFilter,
+            ) -> impl Iterator<Item = (EcsRowHandle, &$physics)> {
+                self.objects
+                    .storage()
+                    .physics_object
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(row, body)| {
+                        let handle = self.objects.row_handle(row)?;
+                        filter
+                            .accepts(handle, body.collision)
+                            .then_some((handle, body))
+                    })
+            }
+
+            /// Returns matching objects with colliders overlapping the query shape.
+            pub fn overlap_shape(&self, shape: &$hitbox, filter: QueryFilter) -> Vec<EcsRowHandle> {
+                self.query_bodies(filter)
+                    .filter_map(|(id, body)| body.hitbox.intersects(shape).then_some(id))
+                    .collect()
+            }
+
+            /// Returns the closest hit on a finite segment, breaking ties by handle.
+            pub fn raycast(
+                &self,
+                from: $vec,
+                to: $vec,
+                filter: QueryFilter,
+            ) -> Option<RayHit<$vec>> {
+                let (body, fraction) = self
+                    .query_bodies(filter)
+                    .filter_map(|(id, body)| body.hitbox.ray_fraction(from, to).map(|t| (id, t)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))?;
+                Some(RayHit {
+                    body,
+                    fraction,
+                    point: from * (1.0 - fraction) + to * fraction,
+                })
+            }
+        };
+    }
+
     /// ECS-backed default scene for 2D game objects.
     pub struct GameScene2D {
         shaders: StableVec<Shader>,
         rtx_on: bool,
         objects: Ecs<GameObject2D>,
         physics_stepper: PhysicsStepper<GameObject2D>,
+        pub(super) pointer_grab: Option<super::pointer_grab::PointerGrab2D>,
     }
 
     impl GameScene2D {
+        scene_gameplay!(GameObject2D, PhysicsObject2D, Hitbox2D, Vec2);
+
         pub fn new() -> Self {
+            let mut objects = Ecs::new();
+            objects
+                .enable_row_handles()
+                .expect("empty scene identities");
             Self {
                 shaders: StableVec::new(),
                 rtx_on: false,
-                objects: Ecs::new(),
+                objects,
                 physics_stepper: PhysicsStepper::new(),
+                pointer_grab: None,
             }
         }
 
         pub fn with_capacity(capacity: usize) -> io::Result<Self> {
+            let mut objects = Ecs::with_capacity(capacity)?;
+            objects.enable_row_handles()?;
             Ok(Self {
                 shaders: StableVec::new(),
                 rtx_on: false,
-                objects: Ecs::with_capacity(capacity)?,
+                objects,
                 physics_stepper: PhysicsStepper::new(),
+                pointer_grab: None,
             })
         }
 
@@ -865,6 +981,74 @@ pub mod default {
 
         pub fn objects_mut(&mut self) -> &mut Ecs<GameObject2D> {
             &mut self.objects
+        }
+
+        /// Borrows the physics component of the specified ECS row.
+        pub fn physics_object(&self, row: usize) -> Option<&PhysicsObject2D> {
+            self.objects.storage().physics_object.get(row)
+        }
+
+        /// Mutably borrows the physics component without replacing the rest of the row.
+        pub fn physics_object_mut(&mut self, row: usize) -> Option<&mut PhysicsObject2D> {
+            self.objects.storage_mut().physics_object.get_mut(row)
+        }
+
+        pub fn physics_objects(&self) -> impl Iterator<Item = &PhysicsObject2D> {
+            self.objects.storage().physics_object.iter()
+        }
+
+        /// Iterates dynamic bodies available for externally applied forces, excluding the grab.
+        pub fn dynamic_physics_objects_mut(
+            &mut self,
+        ) -> impl Iterator<Item = &mut PhysicsObject2D> {
+            let grabbed = self.grabbed_row();
+            self.objects
+                .storage_mut()
+                .physics_object
+                .iter_mut()
+                .enumerate()
+                .filter(move |(row, body)| Some(*row) != grabbed && body.mass > 0.0)
+                .map(|(_, body)| body)
+        }
+
+        /// Moves a zero-mass body with discrete collision checks against other zero-mass bodies.
+        /// Returns the actual displacement without changing velocities or other bodies.
+        /// Invalid or over-budget moves leave the scene unchanged.
+        pub fn move_kinematic_body(&mut self, row: usize, offset: Vec2) -> io::Result<Vec2> {
+            if !self
+                .physics_object(row)
+                .is_some_and(|body| body.mass == 0.0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a zero-mass body",
+                ));
+            }
+            self.translate_against_static(row, offset)
+        }
+
+        pub(super) fn translate_against_static(
+            &mut self,
+            row: usize,
+            offset: Vec2,
+        ) -> io::Result<Vec2> {
+            let body = self.physics_object(row).unwrap();
+            let mut hitbox = body.hitbox.clone();
+            let collision = body.collision;
+            let obstacles = || {
+                self.objects
+                    .storage()
+                    .physics_object
+                    .iter()
+                    .enumerate()
+                    .filter(move |(index, body)| {
+                        *index != row && body.mass == 0.0 && collision.resolves(body.collision)
+                    })
+                    .map(|(_, body)| &body.hitbox)
+            };
+            let displacement = translate_2d(&mut hitbox, offset, obstacles)?;
+            self.physics_object_mut(row).unwrap().hitbox = hitbox;
+            Ok(displacement)
         }
 
         pub(crate) fn try_for_each_object<E>(
@@ -885,8 +1069,18 @@ pub mod default {
 
         /// Integrates scene objects and resolves collisions in ECS row order.
         pub fn step_physics(&mut self, delta_time: f32, friction: f32) -> io::Result<usize> {
-            self.physics_stepper
-                .step(&mut self.objects, delta_time, friction)
+            // Treat the held body as kinematic without changing its mass outside the step.
+            let held = self.grabbed_row().map(|row| {
+                let mass = &mut self.physics_object_mut(row).unwrap().mass;
+                (row, std::mem::replace(mass, 0.0))
+            });
+            let result = self
+                .physics_stepper
+                .step(&mut self.objects, delta_time, friction);
+            if let Some((row, mass)) = held {
+                self.physics_object_mut(row).unwrap().mass = mass;
+            }
+            result
         }
     }
 
@@ -915,20 +1109,28 @@ pub mod default {
     }
 
     impl GameScene3D {
+        scene_gameplay!(GameObject3D, PhysicsObject3D, Hitbox3D, Vec3);
+
         pub fn new() -> Self {
+            let mut objects = Ecs::new();
+            objects
+                .enable_row_handles()
+                .expect("empty scene identities");
             Self {
                 shaders: StableVec::new(),
                 rtx_on: false,
-                objects: Ecs::new(),
+                objects,
                 physics_stepper: PhysicsStepper::new(),
             }
         }
 
         pub fn with_capacity(capacity: usize) -> io::Result<Self> {
+            let mut objects = Ecs::with_capacity(capacity)?;
+            objects.enable_row_handles()?;
             Ok(Self {
                 shaders: StableVec::new(),
                 rtx_on: false,
-                objects: Ecs::with_capacity(capacity)?,
+                objects,
                 physics_stepper: PhysicsStepper::new(),
             })
         }

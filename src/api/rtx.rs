@@ -692,12 +692,9 @@ mod tests {
 
     #[test]
     fn scene_equality_ignores_cached_bounds() {
-        let scene = Scene::new(vec![Triangle::new([
-            [-1.0, -2.0, 2.0],
-            [1.0, -2.0, 2.0],
-            [0.0, 1.0, 2.0],
+        let scene = Scene::new(vec![
+            Triangle::new([[-1.0, -2.0, 2.0], [1.0, -2.0, 2.0], [0.0, 1.0, 2.0]]).unwrap(),
         ])
-        .unwrap()])
         .unwrap();
         let mut same_geometry = scene.clone();
         same_geometry.bounds = ([0.0; 3], [0.0; 3]);
@@ -749,19 +746,13 @@ mod tests {
         )
         .unwrap();
         let rotated_projection = rotated_camera.projection(32, 32).unwrap();
-        let rotated_outside = Scene::new(vec![Triangle::new([
-            [12.0, -1.0, -9.0],
-            [12.0, 1.0, -9.0],
-            [13.0, 0.0, -9.0],
+        let rotated_outside = Scene::new(vec![
+            Triangle::new([[12.0, -1.0, -9.0], [12.0, 1.0, -9.0], [13.0, 0.0, -9.0]]).unwrap(),
         ])
-        .unwrap()])
         .unwrap();
-        let rotated_visible = Scene::new(vec![Triangle::new([
-            [12.0, -0.5, -4.0],
-            [12.0, 0.5, -4.0],
-            [12.0, 0.0, -3.5],
+        let rotated_visible = Scene::new(vec![
+            Triangle::new([[12.0, -0.5, -4.0], [12.0, 0.5, -4.0], [12.0, 0.0, -3.5]]).unwrap(),
         ])
-        .unwrap()])
         .unwrap();
         assert!(rotated_projection.bounds_outside_frustum(rotated_outside.bounds()));
         assert!(!rotated_projection.bounds_outside_frustum(rotated_visible.bounds()));

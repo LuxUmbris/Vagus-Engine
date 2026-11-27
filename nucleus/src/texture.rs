@@ -146,12 +146,21 @@ pub struct GpuTexture {
     resource: Arc<GpuTextureResource>,
 }
 
+/// Minification and magnification for a single-level texture.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TextureFilter {
+    #[default]
+    Linear,
+    Nearest,
+}
+
 struct GpuTextureResource {
     inner: Arc<DeviceInner>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     sampler: vk::Sampler,
+    filter: TextureFilter,
     width: u32,
     height: u32,
 }
@@ -260,6 +269,16 @@ impl TextureDevice {
         height: u32,
         pixels: &[u8],
     ) -> Result<GpuTexture, String> {
+        self.create_rgba8_texture_with_filter(width, height, pixels, TextureFilter::Linear)
+    }
+
+    pub fn create_rgba8_texture_with_filter(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        filter: TextureFilter,
+    ) -> Result<GpuTexture, String> {
         validate_rgba8_texture_data(width, height, pixels)?;
         let byte_len = pixels.len() as vk::DeviceSize;
         let staging = StagingBuffer::new(Arc::clone(&self.inner), byte_len)?;
@@ -290,6 +309,7 @@ impl TextureDevice {
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             sampler: vk::Sampler::null(),
+            filter,
             width,
             height,
         };
@@ -316,9 +336,13 @@ impl TextureDevice {
             .subresource_range(color_subresource_range());
         texture.view = unsafe { device.create_image_view(&view_info, None) }
             .map_err(|error| format!("failed to create Vulkan texture view: {error}"))?;
+        let vk_filter = match filter {
+            TextureFilter::Linear => vk::Filter::LINEAR,
+            TextureFilter::Nearest => vk::Filter::NEAREST,
+        };
         let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
+            .mag_filter(vk_filter)
+            .min_filter(vk_filter)
             .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
             .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
@@ -335,6 +359,10 @@ impl TextureDevice {
 }
 
 impl GpuTexture {
+    pub fn filter(&self) -> TextureFilter {
+        self.resource.filter
+    }
+
     pub fn width(&self) -> u32 {
         self.resource.width
     }

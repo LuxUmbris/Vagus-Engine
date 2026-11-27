@@ -11,7 +11,11 @@
 //!
 //! Authors: Vincent Noll
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
 
 use crate::api::math::{Vec2, Vec3};
 use crate::api::physics::PhysicsBody;
@@ -209,6 +213,317 @@ impl RgbaColor {
 impl From<Color> for RgbaColor {
     fn from(Color(red, green, blue): Color) -> Self {
         Self(red, green, blue, u8::MAX)
+    }
+}
+
+/// Bitmap-font text styling and layout for the immediate-mode renderer.
+pub mod text {
+    use std::{collections::HashMap, sync::Arc};
+
+    use super::RgbaColor;
+    use crate::api::math::Vec2;
+
+    /// Horizontal placement of each text line inside its bounds.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum Align {
+        #[default]
+        Left,
+        Center,
+        Right,
+    }
+
+    /// Vertical placement of the complete block inside its bounds.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum VerticalAlign {
+        #[default]
+        Top,
+        Middle,
+        Bottom,
+    }
+
+    /// Pixel bounds used for text alignment. Coordinates are framebuffer pixels.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TextBounds {
+        pub position: Vec2,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    impl TextBounds {
+        pub const fn new(position: Vec2, width: u32, height: u32) -> Self {
+            Self {
+                position,
+                width,
+                height,
+            }
+        }
+    }
+
+    /// Per-run appearance. `bold` adds one pixel horizontally; `fat` extrudes in both axes.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TextStyle {
+        pub color: RgbaColor,
+        pub scale: u32,
+        pub bold: bool,
+        pub fat: u32,
+    }
+
+    impl Default for TextStyle {
+        fn default() -> Self {
+            Self {
+                color: RgbaColor::rgba(255, 255, 255, 255),
+                scale: 1,
+                bold: false,
+                fat: 0,
+            }
+        }
+    }
+
+    /// One coverage bitmap; rows are top-to-bottom and pixels are 0-255 alpha coverage.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct Glyph {
+        pub width: u32,
+        pub height: u32,
+        pub advance: u32,
+        pub coverage: Vec<u8>,
+    }
+
+    impl Glyph {
+        pub fn new(
+            width: u32,
+            height: u32,
+            advance: u32,
+            coverage: Vec<u8>,
+        ) -> Result<Self, String> {
+            let expected = width
+                .checked_mul(height)
+                .ok_or_else(|| "glyph bitmap dimensions overflow".to_owned())?
+                as usize;
+            if coverage.len() != expected {
+                return Err(format!(
+                    "glyph bitmap has {} coverage values; expected {expected}",
+                    coverage.len()
+                ));
+            }
+            Ok(Self {
+                width,
+                height,
+                advance,
+                coverage,
+            })
+        }
+    }
+
+    /// User-provided bitmap font. Add glyphs for the characters your text needs.
+    #[derive(Clone, Debug)]
+    pub struct BitmapFont {
+        line_height: u32,
+        fallback_advance: u32,
+        glyphs: HashMap<char, Glyph>,
+        pub(super) revision: Arc<()>,
+    }
+
+    impl BitmapFont {
+        pub fn new(line_height: u32, fallback_advance: u32) -> Self {
+            Self {
+                line_height,
+                fallback_advance,
+                glyphs: HashMap::new(),
+                revision: Arc::new(()),
+            }
+        }
+
+        pub fn insert_glyph(&mut self, character: char, glyph: Glyph) -> Option<Glyph> {
+            // A cache or cloned font can still hold the old revision. Detach before mutation.
+            Arc::make_mut(&mut self.revision);
+            self.glyphs.insert(character, glyph)
+        }
+
+        pub const fn line_height(&self) -> u32 {
+            self.line_height
+        }
+
+        pub const fn fallback_advance(&self) -> u32 {
+            self.fallback_advance
+        }
+
+        fn glyph(&self, character: char) -> Option<&Glyph> {
+            self.glyphs.get(&character)
+        }
+
+        fn advance(&self, character: char, style: TextStyle) -> u32 {
+            let advance = self
+                .glyph(character)
+                .map_or(self.fallback_advance, |glyph| glyph.advance);
+            advance
+                .saturating_mul(style.scale.max(1))
+                .saturating_add(u32::from(style.bold))
+                .saturating_add(style.fat)
+        }
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct TextRun {
+        pub text: String,
+        pub style: TextStyle,
+    }
+
+    /// A sequence of independently styled runs, supporting inline color and weight changes.
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    pub struct Text {
+        pub runs: Vec<TextRun>,
+    }
+
+    impl Text {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn push(&mut self, text: impl Into<String>, style: TextStyle) {
+            self.runs.push(TextRun {
+                text: text.into(),
+                style,
+            });
+        }
+
+        /// Computes glyph positions, honoring explicit newlines and per-line alignment.
+        pub fn layout(
+            &self,
+            font: &BitmapFont,
+            bounds: TextBounds,
+            horizontal: Align,
+            vertical: VerticalAlign,
+            line_spacing: u32,
+        ) -> TextLayout {
+            let mut glyphs = Vec::new();
+            let (width, height) = self.visit_layout(
+                font,
+                bounds,
+                horizontal,
+                vertical,
+                line_spacing,
+                |character, position, glyph, style| {
+                    glyphs.push(PositionedGlyph {
+                        character,
+                        position,
+                        glyph: glyph.clone(),
+                        style,
+                    })
+                },
+            );
+            TextLayout {
+                glyphs,
+                width,
+                height,
+            }
+        }
+
+        pub(super) fn visit_layout(
+            &self,
+            font: &BitmapFont,
+            bounds: TextBounds,
+            horizontal: Align,
+            vertical: VerticalAlign,
+            line_spacing: u32,
+            mut visit: impl FnMut(char, Vec2, &Glyph, TextStyle),
+        ) -> (u32, u32) {
+            let mut lines: Vec<Vec<(char, TextStyle)>> = vec![Vec::new()];
+            for run in &self.runs {
+                for character in run.text.chars() {
+                    if character == '\n' {
+                        lines.push(Vec::new());
+                    } else {
+                        lines
+                            .last_mut()
+                            .expect("text always has a line")
+                            .push((character, run.style));
+                    }
+                }
+            }
+            let widths: Vec<u32> = lines
+                .iter()
+                .map(|line| {
+                    line.iter().fold(0u32, |width, (character, style)| {
+                        width.saturating_add(if *character == '\t' {
+                            font.fallback_advance.saturating_mul(4)
+                        } else {
+                            font.advance(*character, *style)
+                        })
+                    })
+                })
+                .collect();
+            let line_heights: Vec<u32> = lines
+                .iter()
+                .map(|line| {
+                    line.iter()
+                        .fold(font.line_height.max(1), |height, (_, style)| {
+                            height.max(
+                                font.line_height
+                                    .max(1)
+                                    .saturating_mul(style.scale.max(1))
+                                    .saturating_add(style.fat),
+                            )
+                        })
+                })
+                .collect();
+            let width = widths.iter().copied().max().unwrap_or(0);
+            let height = line_heights.iter().fold(
+                line_spacing.saturating_mul(lines.len().saturating_sub(1) as u32),
+                |height, line| height.saturating_add(*line),
+            );
+            let top = match vertical {
+                VerticalAlign::Top => 0,
+                VerticalAlign::Middle => bounds.height.saturating_sub(height) / 2,
+                VerticalAlign::Bottom => bounds.height.saturating_sub(height),
+            };
+            let mut line_top = top;
+            for (line_index, line) in lines.iter().enumerate() {
+                let line_width = widths[line_index];
+                let left = match horizontal {
+                    Align::Left => 0,
+                    Align::Center => bounds.width.saturating_sub(line_width) / 2,
+                    Align::Right => bounds.width.saturating_sub(line_width),
+                };
+                let mut x = left;
+                for (character, style) in line {
+                    if *character == '\t' {
+                        x = x.saturating_add(font.fallback_advance.saturating_mul(4));
+                        continue;
+                    }
+                    if let Some(glyph) = font.glyph(*character) {
+                        visit(
+                            *character,
+                            Vec2 {
+                                x: bounds.position.x + x as f32,
+                                y: bounds.position.y + line_top as f32,
+                            },
+                            glyph,
+                            *style,
+                        );
+                    }
+                    x = x.saturating_add(font.advance(*character, *style));
+                }
+                line_top = line_top
+                    .saturating_add(line_heights[line_index])
+                    .saturating_add(line_spacing);
+            }
+            (width, height)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PositionedGlyph {
+        pub character: char,
+        pub position: Vec2,
+        pub glyph: Glyph,
+        pub style: TextStyle,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct TextLayout {
+        pub glyphs: Vec<PositionedGlyph>,
+        pub width: u32,
+        pub height: u32,
     }
 }
 
@@ -650,12 +965,36 @@ fn out_code(x: f64, y: f64, max_x: f64, max_y: f64) -> u8 {
     })
 }
 
+#[derive(PartialEq)]
+struct BitmapTextPlacement {
+    origin_bits: [u32; 2],
+    size: [u32; 2],
+    horizontal: text::Align,
+    vertical: text::VerticalAlign,
+    line_spacing: u32,
+}
+
+struct CachedBitmapText {
+    font_revision: Arc<()>,
+    text: text::Text,
+    placement: BitmapTextPlacement,
+    triangles: Vec<nucleus::GpuTriangle>,
+}
+
+// Retain only one small label per renderer. Larger draws still submit normally.
+const BITMAP_TEXT_CACHE_TRIANGLES: usize = 2048;
+const BITMAP_TEXT_CACHE_RUNS: usize = 32;
+const BITMAP_TEXT_CACHE_BYTES: usize = 1024;
+
 /// A high-level drawing context attached to one native window.
 pub struct Renderer<'window> {
-    window: &'window mut Window,
+    window: Option<&'window mut Window>,
+    offscreen_size: (u32, u32),
     clear_color: Color,
     presenter: nucleus::Renderer,
     gpu_triangles: Vec<nucleus::GpuTriangle>,
+    bitmap_text_cache: Option<CachedBitmapText>,
+    bitmap_text_last_miss: Option<u64>,
     gpu_opaque_triangles: Vec<nucleus::GpuTriangle>,
     gpu_transparent_triangles: Vec<nucleus::GpuTriangle>,
     projected_scene_scratch: Vec<nucleus::GpuTriangle>,
@@ -738,6 +1077,14 @@ fn circle_outline_points(center: [f64; 2], radius: f64) -> [[f32; 2]; CIRCLE_SEG
     })
 }
 
+impl Renderer<'static> {
+    /// Creates a headless Vulkan raster target; use `present_gpu_readback` to retrieve pixels.
+    pub fn new_offscreen(width: u32, height: u32) -> Result<Self, String> {
+        let presenter = nucleus::Renderer::new_offscreen(width, height)?;
+        Ok(Self::with_target(None, (width, height), presenter))
+    }
+}
+
 impl<'window> Renderer<'window> {
     /// Returns the number of instanced Vulkan draws recorded in the latest presented frame.
     pub fn last_frame_instanced_draw_count(&self) -> usize {
@@ -745,13 +1092,38 @@ impl<'window> Renderer<'window> {
     }
 
     pub fn new(window: &'window mut Window) -> Result<Self, String> {
+        Self::new_with_immediate_present(window, false)
+    }
+
+    /// Creates a renderer that prefers immediate presentation when requested and supported.
+    /// Immediate presentation can tear; unsupported modes fall back to the normal selection.
+    pub fn new_with_immediate_present(
+        window: &'window mut Window,
+        prefer_immediate: bool,
+    ) -> Result<Self, String> {
         let (width, height) = window.framebuffer_size;
-        let presenter = nucleus::Renderer::new(&window.backend, width, height)?;
-        Ok(Self {
+        let presenter = nucleus::Renderer::new_with_immediate_present(
+            &window.backend,
+            width,
+            height,
+            prefer_immediate,
+        )?;
+        Ok(Self::with_target(Some(window), (0, 0), presenter))
+    }
+
+    fn with_target(
+        window: Option<&'window mut Window>,
+        offscreen_size: (u32, u32),
+        presenter: nucleus::Renderer,
+    ) -> Self {
+        Self {
             window,
+            offscreen_size,
             clear_color: Color::default(),
             presenter,
             gpu_triangles: Vec::new(),
+            bitmap_text_cache: None,
+            bitmap_text_last_miss: None,
             gpu_opaque_triangles: Vec::new(),
             gpu_transparent_triangles: Vec::new(),
             projected_scene_scratch: Vec::new(),
@@ -759,7 +1131,20 @@ impl<'window> Renderer<'window> {
             game_scene_texture_scratch: Vec::new(),
             game_scene_texture_cache: HashMap::new(),
             scene_batch_scratch: SceneBatchScratch::default(),
-        })
+        }
+    }
+
+    /// Sets the extent used on the next offscreen frame without replacing its Vulkan device.
+    pub fn resize_offscreen(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if self.window.is_some() || width == 0 || height == 0 {
+            return Err("offscreen resize requires an offscreen renderer and nonzero dimensions".into());
+        }
+        self.offscreen_size = (width, height);
+        Ok(())
+    }
+
+    pub fn framebuffer_size(&self) -> (u32, u32) {
+        self.window.as_ref().map_or(self.offscreen_size, |window| window.framebuffer_size)
     }
 
     /// Creates a shader loader that shares this renderer's Vulkan device.
@@ -815,6 +1200,11 @@ impl<'window> Renderer<'window> {
         self.presenter.ray_tracing_supported()
     }
 
+    /// Restores the built-in graphics shaders.
+    pub fn reset_graphics_shaders(&mut self) -> Result<(), String> {
+        self.presenter.reset_graphics_shaders()
+    }
+
     /// Creates an offscreen ray tracer on this renderer's Vulkan device.
     pub fn rtx_renderer(
         &self,
@@ -827,8 +1217,9 @@ impl<'window> Renderer<'window> {
         ))
     }
 
+    /// Returns the native window. Panics for an offscreen renderer.
     pub fn window_mut(&mut self) -> &mut Window {
-        self.window
+        self.window.as_deref_mut().expect("offscreen renderer has no window")
     }
 
     pub fn clear(&mut self, color: impl Into<Color>) {
@@ -844,6 +1235,111 @@ impl<'window> Renderer<'window> {
             &mut self.game_scene_texture_scratch,
         );
         self.clear_color = color.into();
+    }
+
+    /// Draws bitmap text with per-run color and weight inside pixel-aligned bounds.
+    pub fn draw_text(
+        &mut self,
+        font: &text::BitmapFont,
+        text: &text::Text,
+        bounds: text::TextBounds,
+        horizontal: text::Align,
+        vertical: text::VerticalAlign,
+        line_spacing: u32,
+    ) -> Result<(), String> {
+        let placement = BitmapTextPlacement {
+            origin_bits: [bounds.position.x.to_bits(), bounds.position.y.to_bits()],
+            size: [bounds.width, bounds.height],
+            horizontal,
+            vertical,
+            line_spacing,
+        };
+        if let Some(cached) = &self.bitmap_text_cache
+            && Arc::ptr_eq(&cached.font_revision, &font.revision)
+            && cached.placement == placement
+            && &cached.text == text
+        {
+            // Append the original triangles here, not in a separate layer or reordered batch.
+            self.gpu_triangles.extend_from_slice(&cached.triangles);
+            self.bitmap_text_last_miss = None;
+            return Ok(());
+        }
+
+        let first_triangle = self.gpu_triangles.len();
+        text.visit_layout(
+            font,
+            bounds,
+            horizontal,
+            vertical,
+            line_spacing,
+            |_, position, glyph, style| {
+                let scale = style.scale.max(1);
+                let RgbaColor(red, green, blue, alpha) = style.color;
+                let extra_width = u32::from(style.bold).saturating_add(style.fat);
+                for (index, coverage) in glyph.coverage.iter().copied().enumerate() {
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let x = index as u32 % glyph.width;
+                    let y = index as u32 / glyph.width;
+                    let x = position.x + x.saturating_mul(scale) as f32;
+                    let y = position.y + y.saturating_mul(scale) as f32;
+                    let coverage_alpha =
+                        ((u16::from(alpha) * u16::from(coverage) + 127) / 255) as u8;
+                    self.draw_rectangle_gpu_rgba(
+                        Vec2 { x, y },
+                        scale.saturating_add(extra_width),
+                        scale.saturating_add(style.fat),
+                        RgbaColor::rgba(red, green, blue, coverage_alpha),
+                    );
+                }
+            },
+        );
+        let previous_miss = self.bitmap_text_last_miss.take();
+        let triangles = &self.gpu_triangles[first_triangle..];
+        if triangles.len() <= BITMAP_TEXT_CACHE_TRIANGLES
+            && text.runs.len() <= BITMAP_TEXT_CACHE_RUNS
+            && text
+                .runs
+                .iter()
+                .try_fold(BITMAP_TEXT_CACHE_BYTES, |remaining, run| {
+                    remaining.checked_sub(run.text.len())
+                })
+                .is_some()
+        {
+            // Only retain geometry after seeing a label twice. A fingerprint collision can
+            // admit a label early, but never serves a hit (which checks the exact key above).
+            let mut hasher = DefaultHasher::new();
+            Arc::as_ptr(&font.revision).hash(&mut hasher);
+            placement.origin_bits.hash(&mut hasher);
+            placement.size.hash(&mut hasher);
+            (horizontal as u8, vertical as u8, line_spacing).hash(&mut hasher);
+            for run in &text.runs {
+                let RgbaColor(r, g, b, a) = run.style.color;
+                run.text.hash(&mut hasher);
+                (r, g, b, a, run.style.scale, run.style.bold, run.style.fat).hash(&mut hasher);
+            }
+            let fingerprint = hasher.finish();
+            if previous_miss != Some(fingerprint) {
+                self.bitmap_text_last_miss = Some(fingerprint);
+                return Ok(());
+            }
+
+            let mut cached_triangles = self
+                .bitmap_text_cache
+                .take()
+                .map_or_else(Vec::new, |entry| entry.triangles);
+            cached_triangles.clear();
+            cached_triangles.reserve_exact(triangles.len());
+            cached_triangles.extend_from_slice(triangles);
+            self.bitmap_text_cache = Some(CachedBitmapText {
+                font_revision: Arc::clone(&font.revision),
+                text: text.clone(),
+                placement,
+                triangles: cached_triangles,
+            });
+        }
+        Ok(())
     }
 
     /// Draws a point at rounded `Vec2` coordinates; invalid coordinates are ignored.
@@ -914,6 +1410,103 @@ impl<'window> Renderer<'window> {
             .map_err(|error| format!("queueing GPU texture quad failed: {error}"))?;
         self.gpu_texture_quads.push(quad);
         Ok(())
+    }
+
+    /// Queues a tinted 2D quad in texture UV order (TL, TR, BR, BL).
+    /// Corners are framebuffer pixels and may be rotated or mirrored. `None` draws a solid quad
+    /// in the same ordered layer as textured quads.
+    pub fn draw_quad_gpu(
+        &mut self,
+        texture: Option<&crate::api::texture::GpuTexture>,
+        corners: [Vec2; 4],
+        RgbaColor(r, g, b, a): RgbaColor,
+    ) -> Result<(), String> {
+        let texture = match texture {
+            Some(texture) => {
+                let texture = texture.backend_clone();
+                self.presenter.validate_gpu_texture(&texture)?;
+                texture
+            }
+            None => self.presenter.white_texture(),
+        };
+        let quad = nucleus::GpuTextureQuad::new_screen_quad(
+            texture, corners.map(|point| [point.x, point.y]), [r, g, b, a],
+        )?;
+        self.gpu_texture_quads
+            .try_reserve(1)
+            .map_err(|error| format!("queueing GPU texture quad failed: {error}"))?;
+        self.gpu_texture_quads.push(quad);
+        Ok(())
+    }
+
+    #[cfg(feature = "project-runtime")]
+    pub(crate) fn draw_project_geometry(
+        &mut self,
+        geometry: &crate::api::rtx::Scene,
+        projection: &crate::api::rtx::CameraProjection,
+        sampled: Option<(&crate::api::texture::GpuTexture, bool)>,
+        RgbaColor(r, g, b, a): RgbaColor,
+        light: [f32; 3],
+        ambient: f32,
+    ) -> Result<usize, String> {
+        if geometry.triangles().len() >= SCENE_BOUNDS_CULL_MIN_TRIANGLES
+            && projection.bounds_outside_frustum(geometry.bounds())
+        {
+            return Ok(0);
+        }
+        let (texture, texture_opaque) = match sampled {
+            Some((texture, opaque)) => {
+                let texture = texture.backend_clone();
+                self.presenter.validate_gpu_texture(&texture)?;
+                (texture, opaque)
+            }
+            None => (self.presenter.white_texture(), true),
+        };
+        let gpu_projection = projection.gpu_projection_parameters()?;
+        let initial = self.gpu_texture_quads.len();
+        self.gpu_texture_quads.try_reserve(geometry.triangles().len())
+            .map_err(|error| format!("queueing project triangles failed: {error}"))?;
+        for triangle in geometry.triangles() {
+            let points = projection.camera_space_triangle(triangle.vertices())?;
+            if projection.triangle_outside_frustum(&points) {
+                continue;
+            }
+            let Some(normal) = triangle.flat_normal() else { continue; };
+            let lighting = Some((normal, light, ambient));
+            let opaque = a == u8::MAX && texture_opaque;
+            // Keep the existing software clip guard for extreme untextured geometry.
+            if sampled.is_none() && points.iter().any(|point| {
+                point[0].abs() / gpu_projection[0] > 1.0e6
+                    || point[1].abs() / gpu_projection[1] > 1.0e6
+                    || point[2].abs() > 1.0e6
+            }) {
+                let (clipped, count) = projection.camera_space_triangle_clipped(triangle.vertices())?;
+                self.gpu_texture_quads.try_reserve(count)
+                    .map_err(|error| format!("queueing clipped project triangles failed: {error}"))?;
+                for points in clipped[..count].iter().copied() {
+                    self.gpu_texture_quads.push(nucleus::GpuTextureQuad::new_camera_triangle(
+                        texture.clone(), points, [[0.; 2]; 3], gpu_projection, [r, g, b, a], lighting, opaque,
+                    )?);
+                }
+            } else {
+                self.gpu_texture_quads.try_reserve(1)
+                    .map_err(|error| format!("queueing project triangles failed: {error}"))?;
+                self.gpu_texture_quads.push(nucleus::GpuTextureQuad::new_camera_triangle(
+                    texture.clone(), points, *triangle.uvs(), gpu_projection, [r, g, b, a], lighting, opaque,
+                )?);
+            }
+        }
+        Ok(self.gpu_texture_quads.len() - initial)
+    }
+
+    #[cfg(feature = "project-runtime")]
+    pub(crate) fn sort_project_geometry(&mut self) {
+        // Draw all opaque geometry before translucent geometry, then blend far to near.
+        self.gpu_texture_quads.sort_by(|left, right| {
+            right.is_opaque().cmp(&left.is_opaque()).then_with(|| {
+                right.sort_depth().unwrap_or_default().total_cmp(&left.sort_depth().unwrap_or_default())
+            })
+        });
     }
 
     /// Queues 2D ECS sprites using each physics hitbox's axis-aligned bounds.
@@ -993,7 +1586,7 @@ impl<'window> Renderer<'window> {
             &mut self.scene_batch_scratch.mesh_buffer_pool,
             &mut self.game_scene_texture_scratch,
         );
-        let (width, height) = self.window.framebuffer_size;
+        let (width, height) = self.framebuffer_size();
         let projection = camera.projection(width, height)?;
         let gpu_projection = projection.gpu_projection_parameters()?;
         let gpu_camera_projection = projection.gpu_camera_projection()?;
@@ -1585,7 +2178,7 @@ impl<'window> Renderer<'window> {
         light_direction: [f32; 3],
         ambient: f32,
     ) -> Result<usize, String> {
-        let (width, height) = self.window.framebuffer_size;
+        let (width, height) = self.framebuffer_size();
         let RgbaColor(red, green, blue, alpha) = color.into();
         reset_projected_scene_scratch(&mut self.projected_scene_scratch, 0)?;
         let projection = camera.projection(width, height)?;
@@ -1803,7 +2396,7 @@ impl<'window> Renderer<'window> {
     /// Clears the frame to `clear_color` and submits the queued GPU layers.
     pub fn present_gpu(&mut self, clear_color: impl Into<Color>) -> Result<(), String> {
         let Color(red, green, blue) = clear_color.into();
-        let (width, height) = self.window.framebuffer_size;
+        let (width, height) = self.framebuffer_size();
         self.sort_transparent_triangles();
         self.presenter
             .present_gpu_layers_with_textures(
@@ -1836,7 +2429,7 @@ impl<'window> Renderer<'window> {
         clear_color: impl Into<Color>,
     ) -> Result<Vec<[u8; 4]>, String> {
         let Color(red, green, blue) = clear_color.into();
-        let (width, height) = self.window.framebuffer_size;
+        let (width, height) = self.framebuffer_size();
         self.sort_transparent_triangles();
         self.presenter
             .present_gpu_readback_layers_with_textures(
@@ -1881,6 +2474,99 @@ mod tests {
     use crate::api::rtx::Triangle;
     use crate::api::scene::default::{GameObject3D, GameScene3D, Mesh3D, Transform3D};
     use nucleus::GpuTriangle;
+
+    /// Run with `cargo test --release --lib bitmap_text_submission -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual CPU submission benchmark; requires an offscreen Vulkan device"]
+    fn bitmap_text_submission() {
+        use super::{Renderer, RgbaColor, text::*};
+        use std::{hint::black_box, time::Instant};
+
+        let mut font = BitmapFont::new(5, 3);
+        for (ch, rows) in [
+            ('F', [7, 4, 6, 4, 4]),
+            ('P', [7, 5, 7, 4, 4]),
+            ('S', [7, 4, 7, 1, 7]),
+            (':', [0, 2, 0, 2, 0]),
+            ('.', [0, 0, 0, 0, 2]),
+            ('0', [7, 5, 5, 5, 7]),
+            ('6', [7, 4, 7, 5, 7]),
+        ] {
+            let coverage = rows
+                .into_iter()
+                .flat_map(|row| [4, 2, 1].map(|bit| if row & bit != 0 { 255 } else { 0 }))
+                .collect();
+            font.insert_glyph(ch, Glyph::new(3, 5, 4, coverage).unwrap());
+        }
+        let texts = ["FPS: 60.6", "FPS: 06.6"].map(|label| {
+            let mut text = Text::new();
+            text.push(
+                label,
+                TextStyle {
+                    scale: 2,
+                    ..TextStyle::default()
+                },
+            );
+            text
+        });
+        let bounds = TextBounds::new(Vec2 { x: 18.0, y: 12.0 }, 128, 22);
+        let clear = Color(0, 0, 0);
+        let white = RgbaColor::rgba(255, 255, 255, 255);
+        let mut renderer = Renderer::new_offscreen(160, 48).unwrap();
+        const TRIANGLES: usize = 136;
+        const WARMUP: usize = 512;
+        const SAMPLES: usize = 11;
+        const DRAWS: usize = 6000;
+
+        for (mode, label) in ["repeated", "alternating", "rectangle_control"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut draw = |index: usize| {
+                renderer.clear(clear);
+                let start = Instant::now();
+                if mode == 2 {
+                    for pixel in 0..TRIANGLES / 2 {
+                        renderer.draw_rectangle_gpu_rgba(
+                            black_box(Vec2 {
+                                x: pixel as f32,
+                                y: 12.0,
+                            }),
+                            2,
+                            2,
+                            white,
+                        );
+                    }
+                } else {
+                    renderer
+                        .draw_text(
+                            black_box(&font),
+                            black_box(&texts[if mode == 0 { 0 } else { index % 2 }]),
+                            bounds,
+                            Align::Left,
+                            VerticalAlign::Middle,
+                            0,
+                        )
+                        .unwrap();
+                }
+                let elapsed = start.elapsed();
+                assert_eq!(black_box(&renderer.gpu_triangles).len(), TRIANGLES);
+                elapsed.as_nanos() as f64
+            };
+            for i in 0..WARMUP {
+                draw(i);
+            }
+            let mut samples = [0.0; SAMPLES];
+            for sample in &mut samples {
+                *sample = (0..DRAWS).map(&mut draw).sum::<f64>() / DRAWS as f64;
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "bitmap_text {label}: median={:.1} ns/draw triangles={TRIANGLES} samples={samples:.1?}",
+                samples[SAMPLES / 2]
+            );
+        }
+    }
 
     #[test]
     fn named_colors_map_to_rgb_values() {

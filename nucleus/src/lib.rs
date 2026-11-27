@@ -16,7 +16,7 @@ mod input_text;
 mod shader;
 pub use shader::{ShaderDevice, ShaderModule, validate_spirv_words};
 mod texture;
-pub use texture::{GpuTexture, TextureDevice, validate_rgba8_texture_data};
+pub use texture::{GpuTexture, TextureDevice, TextureFilter, validate_rgba8_texture_data};
 pub mod rtx;
 
 #[derive(Clone, Debug, PartialEq)]
