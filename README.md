@@ -4,7 +4,7 @@
   <img src="vagus_logo.svg" alt="Vagus Engine logo" width="400">
 </p>
 
-<p align="center"><strong>A modular Rust game-engine workspace for building worlds, simulations, and interactive graphics.</strong></p>
+<p align="center"><strong>A custom source-first game engine written in Rust.</strong></p>
 
 Vagus Engine brings its public engine API together with native backends and low-level Rust utilities. The project is under active development, so APIs and backend support are evolving.
 
