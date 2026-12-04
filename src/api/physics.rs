@@ -203,6 +203,29 @@ pub mod hitbox {
             }
         }
 
+        pub fn center_of_mass(&self) -> Vec3 {
+            let points: Vec<Vec3> = match self {
+                Self::Quad(a, b, c, d, e, f, g, h, _) => vec![*a, *b, *c, *d, *e, *f, *g, *h],
+                Self::Object(points, _) => points.iter().copied().collect(),
+                Self::Sphere(_, center) => return *center,
+            };
+            if points.is_empty() {
+                return self.origin();
+            }
+            let count = points.len() as f32;
+            let sum = points.into_iter().fold(zero3(), |sum, point| Vec3 {
+                x: sum.x + point.x,
+                y: sum.y + point.y,
+                z: sum.z + point.z,
+            });
+            let origin = self.origin();
+            Vec3 {
+                x: origin.x + sum.x / count,
+                y: origin.y + sum.y / count,
+                z: origin.z + sum.z / count,
+            }
+        }
+
         pub(super) fn broadphase_bounds(&self) -> Option<[(f64, f64); 3]> {
             match self {
                 Self::Quad(a, b, c, d, e, f, g, h, origin) => {
@@ -383,6 +406,20 @@ pub mod hitbox {
             }
         }
 
+        pub fn center_of_mass(&self) -> Vec2 {
+            let (points, origin) = match self {
+                Self::Rectangular(a, b, c, d, origin, _) => (vec![*a, *b, *c, *d], *origin),
+                Self::Triangular(a, b, c, origin, _) => (vec![*a, *b, *c], *origin),
+                Self::Polygon(points, origin, _) => (points.iter().copied().collect(), *origin),
+                Self::Circle(_, center) => return *center,
+            };
+            let local = polygon_center_of_mass(points.into_iter());
+            Vec2 {
+                x: origin.x + local.x,
+                y: origin.y + local.y,
+            }
+        }
+
         pub(super) fn broadphase_bounds(&self) -> Option<[(f64, f64); 3]> {
             match self {
                 Self::Rectangular(a, b, c, d, origin, _) => bounds2([*a, *b, *c, *d], *origin),
@@ -421,6 +458,35 @@ pub mod hitbox {
         fn separation(&self, rhs: &Hitbox2D) -> Vec2 {
             minimum_translation(self, rhs).unwrap_or(Vec2 { x: 0.0, y: 0.0 })
         }
+    }
+
+    fn polygon_center_of_mass(points: impl IntoIterator<Item = Vec2>) -> Vec2 {
+        let points: Vec<Vec2> = points.into_iter().collect();
+        if points.is_empty() {
+            return Vec2 { x: 0.0, y: 0.0 };
+        }
+        let mut twice_area = 0.0_f64;
+        let mut x_sum = 0.0_f64;
+        let mut y_sum = 0.0_f64;
+        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).take(points.len()) {
+            let cross = f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y);
+            twice_area += cross;
+            x_sum += (f64::from(a.x) + f64::from(b.x)) * cross;
+            y_sum += (f64::from(a.y) + f64::from(b.y)) * cross;
+        }
+        if twice_area.abs() > f64::EPSILON {
+            let scale = 1.0 / (3.0 * twice_area);
+            return Vec2 {
+                x: (x_sum * scale) as f32,
+                y: (y_sum * scale) as f32,
+            };
+        }
+        let count = points.len() as f32;
+        let sum = points.into_iter().fold(Vec2 { x: 0.0, y: 0.0 }, |sum, point| Vec2 {
+            x: sum.x + point.x,
+            y: sum.y + point.y,
+        });
+        Vec2 { x: sum.x / count, y: sum.y / count }
     }
 
     impl Default for Hitbox2D {
@@ -1767,14 +1833,26 @@ fn moment_of_inertia_2d(hitbox: &Hitbox2D, mass: f64) -> Option<f64> {
     if !mass.is_finite() || mass <= 0.0 {
         return None;
     }
+    let origin = hitbox.origin();
+    let center = hitbox.center_of_mass();
+    let local_center = Vec2 {
+        x: center.x - origin.x,
+        y: center.y - origin.y,
+    };
+    let centered = |point: Vec2| Vec2 {
+        x: point.x - local_center.x,
+        y: point.y - local_center.y,
+    };
     match hitbox {
         Hitbox2D::Rectangular(a, b, c, d, _, _) => {
-            polygon_moment_of_inertia([*a, *b, *c, *d].into_iter(), mass)
+            polygon_moment_of_inertia([*a, *b, *c, *d].map(centered).into_iter(), mass)
         }
         Hitbox2D::Triangular(a, b, c, _, _) => {
-            polygon_moment_of_inertia([*a, *b, *c].into_iter(), mass)
+            polygon_moment_of_inertia([*a, *b, *c].map(centered).into_iter(), mass)
         }
-        Hitbox2D::Polygon(points, _, _) => polygon_moment_of_inertia(points.iter().copied(), mass),
+        Hitbox2D::Polygon(points, _, _) => {
+            polygon_moment_of_inertia(points.iter().copied().map(centered), mass)
+        }
         Hitbox2D::Circle(radius, _) if radius.is_finite() && *radius > 0.0 => {
             let inertia = 0.5 * mass * f64::from(*radius).powi(2);
             (inertia.is_finite() && inertia > 0.0).then_some(inertia)
@@ -1811,9 +1889,9 @@ fn angular_velocity_after_impulse(
     let Some(inertia) = moment_of_inertia_2d(hitbox, mass) else {
         return Some(angular_velocity);
     };
-    let origin = hitbox.origin();
-    let arm_x = f64::from(contact.x) - f64::from(origin.x);
-    let arm_y = f64::from(contact.y) - f64::from(origin.y);
+    let center = hitbox.center_of_mass();
+    let arm_x = f64::from(contact.x) - f64::from(center.x);
+    let arm_y = f64::from(contact.y) - f64::from(center.y);
     let torque = arm_x * impulse_y - arm_y * impulse_x;
     checked_f32(f64::from(angular_velocity) + torque / inertia)
 }

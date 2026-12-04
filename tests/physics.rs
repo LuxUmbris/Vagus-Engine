@@ -141,6 +141,14 @@ fn rectangular_origin_offsets_local_vertices() {
     );
     assert!(rect.intersects(&Hitbox2D::circle(0.25, point(10.5, 10.5))));
     assert!(!rect.intersects(&Hitbox2D::circle(0.25, point(0.5, 0.5))));
+    let square = Hitbox2D::rectangular_at(
+        point(0.0, 0.0),
+        point(2.0, 0.0),
+        point(2.0, 2.0),
+        point(0.0, 2.0),
+        point(10.0, 20.0),
+    );
+    assert_eq!(square.center_of_mass(), point(11.0, 21.0));
 
     let triangle = Hitbox2D::triangular_at(
         point(0.0, 0.0),
